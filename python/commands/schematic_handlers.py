@@ -4363,10 +4363,11 @@ class SchematicHandlersMixin:
                 target = new.Reference()
             elif name == "Value":
                 target = new.Value()
-            elif hasattr(new, "HasField"):  # KiCad 10
+            elif hasattr(new, "GetFieldByName"):  # KiCad 9 (9.0.2 has HasField too,
+                # but its GetField takes a field id, not a name)
+                target = new.GetFieldByName(name)
+            else:  # KiCad 10
                 target = new.GetField(name) if new.HasField(name) else None
-            else:  # KiCad 9
-                target = new.GetFieldByName(name) if hasattr(new, "GetFieldByName") else None
             if target is None:
                 continue
             for getter, setter in (

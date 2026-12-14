@@ -481,7 +481,7 @@ def test_fallback_without_kicad_cli_says_so(tmp_path, monkeypatch):
 
 def _field(fp, name):
     """KiCad 10 has GetField(name); KiCad 9 GetFieldByName(name)."""
-    return fp.GetField(name) if hasattr(fp, "HasField") else fp.GetFieldByName(name)
+    return fp.GetFieldByName(name) if hasattr(fp, "GetFieldByName") else fp.GetField(name)
 
 
 def _rework_board(board_path: Path):
