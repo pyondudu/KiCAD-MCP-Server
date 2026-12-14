@@ -29,9 +29,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from commands.symbol_creator import KICAD9_SYMBOL_LIB_VERSION
+from commands.symbol_creator import symbol_lib_header
 from utils.kicad_version import sch_header_line
 from utils.sexpr_format import escape_sexpr_string
+from utils.subprocess_flags import windows_no_console_flags
 
 logger = logging.getLogger("kicad_interface")
 
@@ -1109,10 +1110,12 @@ def generate_sym_lib(sym_geoms: List["_EagleSymGeom"], lib_path: str) -> None:
     lets KiCad resolve the symbols both from the embedded lib_symbols section
     and from this library file.
     """
+    version, generator_version = symbol_lib_header(os.path.dirname(lib_path))
     out: List[str] = []
     out.append(
-        f"(kicad_symbol_lib (version {KICAD9_SYMBOL_LIB_VERSION})"
+        f"(kicad_symbol_lib (version {version})"
         ' (generator "kicad_symbol_editor")\n'
+        f' (generator_version "{generator_version}")\n'
     )
 
     for sg in sym_geoms:
@@ -1828,6 +1831,8 @@ class EagleCommands:
                 capture_output=True,
                 text=True,
                 timeout=120,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
             )
             if result.returncode != 0 or not os.path.exists(report_path):
                 return None
@@ -1864,6 +1869,8 @@ class EagleCommands:
                 capture_output=True,
                 text=True,
                 timeout=60,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
             )
             if result.returncode == 0 and os.path.exists(pcb_out):
                 return True, "PCB imported successfully"

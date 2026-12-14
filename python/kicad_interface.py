@@ -249,6 +249,7 @@ from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
 from utils.kicad_process import KiCADProcessManager, check_and_launch_kicad
 from utils.platform_helper import PlatformHelper
 from utils.project_settings_guard import preserve_project_settings
+from utils.subprocess_flags import windows_no_console_flags
 
 from utils import interactive_schematic
 
@@ -342,7 +343,7 @@ Windows Troubleshooting:
         elif sys.platform == "darwin":
             help_message = """
 macOS Troubleshooting:
-1. Verify KiCAD is installed: /Applications/KiCad/KiCad.app
+1. Verify KiCAD is installed: /Applications/KiCad/KiCad.app or /Applications/KiCad.app
 2. Check PYTHONPATH points to KiCAD's Python packages
 3. Run: python3 -c "import pcbnew" to test
 """
@@ -401,6 +402,7 @@ try:
     from commands.backannotate_footprints import backannotate_footprints
     from commands.board import BoardCommands
     from commands.board.origin import BoardOriginCommands
+    from commands.board.outline import TEXT_STYLES
     from commands.component import ComponentCommands
     from commands.connection_schematic import ConnectionManager
     from commands.datasheet_manager import DatasheetManager
@@ -441,6 +443,10 @@ try:
     from commands.schematic_field_layout import SchematicFieldLayoutCommands
     from commands.schematic_hierarchy import SchematicHierarchyCommands
     from commands.schematic_lint import SchematicLintCommands
+    from commands.schematic_rectangles import (
+        list_schematic_rectangles,
+        set_schematic_rectangle,
+    )
     from commands.set_symbol_pin_type import set_symbol_pin_type
     from commands.stackup import StackupCommands
     from commands.symbol_creator import SymbolCreator
@@ -449,6 +455,9 @@ try:
     from commands.symbol_schematic import SymbolSchematicCommands
     from commands.update_symbol_from_library import update_symbol_from_library
     from commands.validate_kicad_files import validate_schematic, validate_symbol_library
+    from commands.variant_bom import export_variant_bom
+    from commands.variant_components import get_component_variant, set_component_variant
+    from commands.variant_registry import create_variant, list_variants
     from commands.via_summary import ViaSummaryCommands
 
     logger.info("Successfully imported all command handlers")
@@ -527,6 +536,8 @@ class KiCADInterface(SchematicHandlersMixin):
         self.gui_driver_commands = GuiDriverCommands(self)
         self.library_commands = LibraryCommands(self.footprint_library)
         self._current_project_path: Optional[Path] = None  # set when boardPath is known
+        # Set when a command's boardPath switched the session to another board (#519).
+        self._board_switch_note: Optional[Dict[str, Any]] = None
 
         # Initialize symbol library manager (for searching local KiCad symbol libraries)
         self.symbol_library_commands = SymbolLibraryCommands()
@@ -597,6 +608,7 @@ class KiCADInterface(SchematicHandlersMixin):
             "batch_move_components": self._handle_batch_move_components,
             "rotate_component": self.component_commands.rotate_component,
             "delete_component": self.component_commands.delete_component,
+            "group_components": self.component_commands.group_components,
             "edit_component": self.component_commands.edit_component,
             "get_component_properties": self.component_commands.get_component_properties,
             "get_component_list": self.component_commands.get_component_list,
@@ -635,6 +647,7 @@ class KiCADInterface(SchematicHandlersMixin):
             "create_netclass": self.routing_commands.create_netclass,
             "set_net_color": self.routing_commands.set_net_color,
             "add_copper_pour": self.routing_commands.add_copper_pour,
+            "add_copper_keepout": self._ipc_add_copper_keepout,
             "route_differential_pair": self.routing_commands.route_differential_pair,
             "refill_zones": self._handle_refill_zones,
             # Design rule commands
@@ -651,6 +664,7 @@ class KiCADInterface(SchematicHandlersMixin):
             # generic scriptable surface, destructive names are advisory-flagged
             # with a "⚠ " prefix — never gated). See commands/gui_driver.py.
             "install_gui_driver": self.gui_driver_commands.install_gui_driver,
+            "uninstall_gui_driver": self.gui_driver_commands.uninstall_gui_driver,
             "kicad_gui_tree": self.gui_driver_commands.kicad_gui_tree,
             "kicad_gui_click": self.gui_driver_commands.kicad_gui_click,
             "kicad_run_action_plugin": self.gui_driver_commands.kicad_run_action_plugin,
@@ -706,6 +720,12 @@ class KiCADInterface(SchematicHandlersMixin):
             "batch_add_and_connect": self.batch_commands.batch_add_and_connect,
             "update_symbol_from_library": update_symbol_from_library,
             "add_library_symbol_property": add_library_symbol_property,
+            # Assembly variants operate on the supplied files, not the loaded board.
+            "list_variants": list_variants,
+            "create_variant": create_variant,
+            "get_component_variant": get_component_variant,
+            "set_component_variant": set_component_variant,
+            "export_variant_bom": export_variant_bom,
             # JLCPCB API commands (complete parts catalog via API)
             "download_jlcpcb_database": self._handle_download_jlcpcb_database,
             "search_jlcpcb_parts": self._handle_search_jlcpcb_parts,
@@ -780,6 +800,7 @@ class KiCADInterface(SchematicHandlersMixin):
             # Schematic analysis tools (read-only)
             "get_schematic_view_region": self._handle_get_schematic_view_region,
             "find_overlapping_elements": self._handle_find_overlapping_elements,
+            "check_schematic_legibility": self._handle_check_schematic_legibility,
             "get_elements_in_region": self._handle_get_elements_in_region,
             "find_wires_crossing_symbols": self._handle_find_wires_crossing_symbols,
             "find_orphaned_wires": self._handle_find_orphaned_wires,
@@ -789,6 +810,9 @@ class KiCADInterface(SchematicHandlersMixin):
             "add_schematic_hierarchical_label": self._handle_add_schematic_hierarchical_label,
             "add_schematic_text": self._handle_add_schematic_text,
             "list_schematic_texts": self._handle_list_schematic_texts,
+            "set_schematic_paper": self._handle_set_schematic_paper,
+            "list_schematic_rectangles": list_schematic_rectangles,
+            "set_schematic_rectangle": set_schematic_rectangle,
             "add_sheet_pin": self._handle_add_sheet_pin,
             "import_svg_logo": self._handle_import_svg_logo,
             # UI/Process management commands
@@ -851,6 +875,7 @@ class KiCADInterface(SchematicHandlersMixin):
         # Routing commands
         "route_trace": "_ipc_route_trace",
         "route_arc_trace": "_ipc_route_arc_trace",
+        "route_pad_to_pad": "_ipc_route_pad_to_pad",
         "add_via": "_ipc_add_via",
         "add_net": "_ipc_add_net",
         "modify_trace": "_ipc_modify_trace",
@@ -859,6 +884,7 @@ class KiCADInterface(SchematicHandlersMixin):
         "get_nets_list": "_ipc_get_nets_list",
         # Zone commands
         "add_copper_pour": "_ipc_add_copper_pour",
+        "add_copper_keepout": "_ipc_add_copper_keepout",
         "refill_zones": "_ipc_refill_zones",
         # Board commands
         "add_text": "_ipc_add_text",
@@ -875,10 +901,20 @@ class KiCADInterface(SchematicHandlersMixin):
         "delete_component": "_ipc_delete_component",
         "get_component_list": "_ipc_get_component_list",
         "get_component_properties": "_ipc_get_component_properties",
+        "get_component_pads": "_ipc_get_component_pads",
         "set_footprint_type": "_ipc_set_footprint_type",
         "add_component_3d_model": "_ipc_add_component_3d_model",
         # Save command
         "save_project": "_ipc_save_project",
+    }
+
+    # IPC handlers that rewrite whole footprints with UpdateItems, which loses
+    # footprint data inside KiCad (#569). Their replies carry a warning.
+    IPC_FOOTPRINT_UPDATE_COMMANDS = {
+        "move_component",
+        "rotate_component",
+        "set_footprint_type",
+        "add_component_3d_model",
     }
 
     # Commands that are implemented by the explicit IPC command handlers in
@@ -902,7 +938,33 @@ class KiCADInterface(SchematicHandlersMixin):
     FILE_ANSWERABLE_READS = {
         "get_board_info",
         "get_component_properties",
+        "get_component_pads",
     }
+
+    def _warn_footprint_update_loss(
+        self, command: str, params: Dict[str, Any], result: Dict[str, Any]
+    ) -> None:
+        """Add the #569 warning to a successful IPC reply that rewrote footprints."""
+        if command not in self.IPC_FOOTPRINT_UPDATE_COMMANDS or not result.get("success"):
+            return
+        from kicad_api.ipc_backend import footprint_update_loss_warning
+
+        if command == "add_component_3d_model":
+            references = [
+                str(d.get("reference", ""))
+                for d in result.get("details") or []
+                if isinstance(d, dict) and d.get("added")
+            ]
+        else:
+            reference = params.get("reference", params.get("componentId", ""))
+            references = [str(reference)] if reference else []
+        backend = getattr(self, "ipc_backend", None)
+        version = None
+        if backend is not None and hasattr(backend, "running_kicad_version"):
+            version = backend.running_kicad_version()
+        warning = footprint_update_loss_warning(version, references)
+        if warning:
+            result.setdefault("warnings", []).append(warning)
 
     @staticmethod
     def _normalize_board_path(path: Any) -> Optional[str]:
@@ -974,9 +1036,34 @@ class KiCADInterface(SchematicHandlersMixin):
         """Whether the session pin permits routing board commands over IPC."""
         return getattr(self, "session_backend", None) != "swig"
 
+    def _ipc_owns_live_board(self, board_path: Optional[str] = None) -> bool:
+        """Whether the board open in KiCad is the one this session edits over IPC (#606).
+
+        True when the session is pinned to IPC, or when IPC is connected and KiCad
+        has ``board_path`` open (default: the loaded board, else any board).
+        """
+        session = getattr(self, "session_backend", None)
+        pinned_path = getattr(self, "session_board_path", None)
+        if session == "ipc":
+            path = board_path or pinned_path
+            return bool(path) and self._normalize_board_path(path) == self._normalize_board_path(
+                pinned_path
+            )
+        if session == "swig" or not (getattr(self, "use_ipc", False) and self._ipc_session_alive()):
+            return False
+        path = board_path or self._current_board_path()
+        return self._ipc_board_path_matches(path) if path else self._ipc_has_open_board()
+
     def _ipc_session_alive(self) -> bool:
         backend = getattr(self, "ipc_backend", None)
         return bool(backend and backend.is_connected())
+
+    def _connect_ipc_if_kicad_started(self) -> None:
+        """Connect IPC if KiCad started after the server, unless the session is pinned to SWIG."""
+        if self._session_allows_ipc() and not (
+            getattr(self, "use_ipc", False) and self._ipc_session_alive()
+        ):
+            self._try_enable_ipc_backend()
 
     def _downgrade_session_to_swig(self) -> None:
         """Fall back to SWIG when an IPC-pinned session loses its connection.
@@ -1111,6 +1198,10 @@ class KiCADInterface(SchematicHandlersMixin):
             if refusal:
                 return refusal
 
+            live_board_access = self._live_board_access(command, params)
+            if live_board_access == "edit":
+                return self._live_board_refusal(command)
+
             if command in self.IPC_CAPABLE_COMMANDS and self._session_allows_ipc():
                 self._try_enable_ipc_backend()
                 # An IPC-pinned session whose connection died (GUI closed)
@@ -1132,6 +1223,12 @@ class KiCADInterface(SchematicHandlersMixin):
                 and command in self.IPC_CAPABLE_COMMANDS
                 and self._session_allows_ipc()
             )
+
+            if command == "add_copper_keepout" and not ipc_can_serve:
+                return {
+                    "success": False,
+                    "message": "A live KiCad PCB editor with IPC is required for copper keepouts; no file fallback was attempted",
+                }
 
             if ipc_can_serve:
                 ipc_handler_name = self.IPC_CAPABLE_COMMANDS[command]
@@ -1155,10 +1252,24 @@ class KiCADInterface(SchematicHandlersMixin):
                             "the file (SWIG) backend instead of IPC"
                         )
                     else:
-                        # Add indicator that IPC was used
+                        # Add indicator that IPC was used. An IPC handler that
+                        # delegated to the SWIG code tags its reply
+                        # ``_backend: "swig"``; that work touched the server's
+                        # board copy, not the live KiCad board, so it must not
+                        # be reported as realtime (#553).
                         if isinstance(result, dict):
-                            result["_backend"] = "ipc"
-                            result["_realtime"] = True
+                            if result.get("_backend") == "swig":
+                                result["_realtime"] = False
+                                result.setdefault(
+                                    "_backend_note",
+                                    "this request was handled by the SWIG code on the "
+                                    "server's copy of the board, not over IPC, so the "
+                                    "board open in the KiCad editor does not reflect it",
+                                )
+                            else:
+                                result["_backend"] = "ipc"
+                                result["_realtime"] = True
+                                self._warn_footprint_update_loss(command, params, result)
 
                         logger.debug(f"IPC command result: {result}")
                         return result
@@ -1169,6 +1280,13 @@ class KiCADInterface(SchematicHandlersMixin):
                     f"IPC handler not available for {command}, falling back to SWIG (deprecated)"
                 )
 
+            # A boardPath that is not the loaded board is loaded first, for the
+            # whole interface, so every handler works on the board the caller named.
+            self._board_switch_note = None
+            refusal = self._load_board_named_by_params(command, params)
+            if refusal:
+                return refusal
+
             # Get the handler for the command
             handler = self.command_routes.get(command)
 
@@ -1176,6 +1294,12 @@ class KiCADInterface(SchematicHandlersMixin):
                 # Execute the command
                 result = handler(params)
                 logger.debug(f"Command result: {result}")
+                # Tell the caller the session moved to boardPath: its next command
+                # without boardPath acts on that board.
+                note = getattr(self, "_board_switch_note", None)
+                if note and isinstance(result, dict):
+                    result.setdefault("sessionBoardPath", note["boardPath"])
+                    result["boardSwitchWarning"] = note["warning"]
 
                 # Add backend indicator
                 if isinstance(result, dict):
@@ -1202,6 +1326,24 @@ class KiCADInterface(SchematicHandlersMixin):
                     # an IPC read was redirected to SWIG for this command.
                     if swig_fallback_note:
                         result["_backend_note"] = swig_fallback_note
+                    if live_board_access == "read" and result.get("success"):
+                        result["_backend_note"] = self._LIVE_BOARD_READ_NOTE
+                    # run_drc runs kicad-cli on the board file. In a realtime
+                    # session the live board can differ from that file, and a
+                    # clean report said nothing about it (#553).
+                    if (
+                        command == "run_drc"
+                        and result.get("success")
+                        and getattr(self, "session_backend", None) == "ipc"
+                        and self._ipc_session_alive()
+                    ):
+                        result["checkedSource"] = "file"
+                        result.setdefault("warnings", []).append(
+                            "DRC checked the board file on disk, not the board open in "
+                            "KiCad. Changes made in the KiCad editor or by realtime (IPC) "
+                            "tools since the last save are not included; run "
+                            "save_project first to check them."
+                        )
 
                 # Update board reference if command was successful
                 if result.get("success", False):
@@ -1273,6 +1415,12 @@ class KiCADInterface(SchematicHandlersMixin):
                         self._record_board_signature()
                         self._last_auto_save_status = None
                     elif command in self._BOARD_MUTATING_COMMANDS:
+                        # A preview changed nothing, so there is nothing to
+                        # save. Saving here anyway wrote whatever unsaved edits
+                        # the loaded board held (and made a backup) while the
+                        # reply said "nothing saved".
+                        if isinstance(result, dict) and result.get("dryRun") is True:
+                            return result
                         # Auto-save after every board mutation via SWIG.
                         # Prevents data loss if Claude hits context limit before
                         # an explicit save_project call.  When auto-save refuses
@@ -1344,6 +1492,8 @@ class KiCADInterface(SchematicHandlersMixin):
         "move_component",
         "rotate_component",
         "delete_component",
+        "group_components",
+        "edit_component",
         "route_trace",
         "route_arc_trace",
         "route_pad_to_pad",
@@ -1368,6 +1518,147 @@ class KiCADInterface(SchematicHandlersMixin):
         "connect_to_net",
         "set_footprint_type",
     }
+
+    # Board edits with no IPC route: they change the server's SWIG copy of the
+    # board, or the board file underneath KiCad. Refused while IPC owns the live
+    # board (#606).
+    _BOARD_EDITS_WITHOUT_IPC = {
+        "add_gnd_stitching_vias",
+        "add_layer",
+        "align_components",
+        "assign_net_to_class",
+        "autoroute",
+        "batch_move_components",
+        "clear_board_outline",
+        "copy_routing_pattern",
+        "create_netclass",
+        "delete_graphic",
+        "duplicate_component",
+        "edit_component",
+        "group_components",
+        "hierarchical_place",
+        "import_ses",
+        "import_svg_logo",
+        "move_footprint_text",
+        "place_component_array",
+        "replace_board_outline",
+        "route_differential_pair",
+        "set_active_layer",
+        "set_board_origin",
+        "set_design_rules",
+        "set_net_color",
+        "set_stackup_layer",
+        "suggest_placement",
+        "sync_schematic_to_board",
+        "update_graphic",
+    }
+
+    # Whether a call edits, read with each handler's own defaults. A call that
+    # does not is a preview and is answered as a read.
+    _BOARD_WRITE_CONDITIONS = {
+        "add_gnd_stitching_vias": lambda p: not bool(p.get("dryRun", False)),
+        "suggest_placement": lambda p: bool(p.get("apply", False)),
+        "sync_schematic_to_board": lambda p: not bool(p.get("dryRun")),
+    }
+
+    # The IPC-capable way to do what a refused edit does, named in the refusal.
+    _IPC_ALTERNATIVES = {
+        "batch_move_components": "move_component for each component",
+        "place_component_array": "place_component for each position",
+        "route_differential_pair": "route_trace for each trace of the pair",
+    }
+
+    # Board reads with no IPC route: they answer from the server's SWIG copy or
+    # the board file. While IPC owns the live board the reply says so (#606).
+    _BOARD_READS_WITHOUT_IPC = {
+        "audit_via_nets",
+        "check_clearance",
+        "check_courtyard_overlaps",
+        "check_placement_clearance",
+        "estimate_airwire_lengths",
+        "export_3d",
+        "export_3d_cli",
+        "export_bom",
+        "export_drill",
+        "export_dsn",
+        "export_gencad",
+        "export_gerber",
+        "export_gerber_single",
+        "export_gerbers",
+        "export_ipc2581",
+        "export_ipcd356",
+        "export_odb",
+        "export_pcb_dxf",
+        "export_pcb_pdf",
+        "export_pcb_svg",
+        "export_pdf",
+        "export_pos",
+        "export_svg",
+        "find_component",
+        "get_board_2d_view",
+        "get_board_extents",
+        "get_board_origin",
+        "get_component_geometry",
+        "get_design_rules",
+        "get_drc_violations",
+        "get_net_pads",
+        "get_pad_position",
+        "get_pads",
+        "get_ratsnest",
+        "get_stackup",
+        "list_graphics",
+        "query_zones",
+        "run_drc",
+        "summarize_net_copper",
+        "summarize_vias",
+    }
+
+    # Parameters naming the board file a command works on, in lookup order.
+    _BOARD_TARGET_PARAMS = ("boardPath", "pcbPath")
+
+    _LIVE_BOARD_READ_NOTE = (
+        "answered from the board file (or the server's copy of it), not the board open "
+        "in the KiCad editor: changes made in KiCad or over IPC since the last save are "
+        "not included. Run save_board first to include them."
+    )
+
+    def _live_board_access(self, command: str, params: Dict[str, Any]) -> Optional[str]:
+        """Return "edit" or "read" when a command with no IPC route reaches the board IPC owns."""
+        if command in self._BOARD_EDITS_WITHOUT_IPC:
+            condition = self._BOARD_WRITE_CONDITIONS.get(command)
+            access = "edit" if condition is None or condition(params) else "read"
+        elif command in self._BOARD_READS_WITHOUT_IPC:
+            access = "read"
+        else:
+            return None
+        self._connect_ipc_if_kicad_started()
+        target = next((params[k] for k in self._BOARD_TARGET_PARAMS if params.get(k)), None)
+        if self._ipc_owns_live_board(target) and self._ipc_session_alive():
+            return access
+        return None
+
+    def _live_board_refusal(self, command: str) -> Dict[str, Any]:
+        """Reply for a board edit that has no IPC route while IPC owns the live board."""
+        alternative = self._IPC_ALTERNATIVES.get(command)
+        remedy = (
+            f"Use {alternative} instead; it edits the board in KiCad."
+            if alternative
+            else "To edit the file instead, save the board (save_board), close it in "
+            "KiCad, then call open_project."
+        )
+        return {
+            "success": False,
+            "message": (
+                f"Refusing {command}: the board is open in KiCad and edited over IPC, "
+                f"and {command} has no IPC route"
+            ),
+            "errorDetails": (
+                "It would change only the server's copy of the board, or the board file "
+                "underneath KiCad: the editor would not show it, and KiCad's next save "
+                "would overwrite it. " + remedy
+            ),
+            "boardOpenInKicad": True,
+        }
 
     # Commands that write a .kicad_sch file. They are refused while the target
     # project's schematic is open in KiCad (_refuse_if_schematic_open). Those in
@@ -1413,8 +1704,11 @@ class KiCADInterface(SchematicHandlersMixin):
         "replace_instance_lib_ids",
         "replace_schematic_component",
         "rotate_schematic_component",
+        "set_component_variant",
         "set_schematic_component_property",
         "set_schematic_property_position",
+        "set_schematic_rectangle",
+        "set_schematic_paper",
         "set_sheet_property",
         "snap_to_grid",
         "suggest_schematic_declutter",
@@ -1717,12 +2011,7 @@ class KiCADInterface(SchematicHandlersMixin):
         dirty is intentionally tri-state: True/False when the MCP has evidence,
         None when no reliable disk signature exists.
         """
-        if (
-            board_path
-            and getattr(self, "session_backend", None) == "ipc"
-            and self._normalize_board_path(board_path)
-            == self._normalize_board_path(getattr(self, "session_board_path", None))
-        ):
+        if self._ipc_owns_live_board(board_path):
             return {
                 "dirty": None,
                 "dirtyReason": "Dirty state is unavailable for the live IPC-owned board",
@@ -1970,6 +2259,94 @@ class KiCADInterface(SchematicHandlersMixin):
             return True
         return all(hasattr(first, m) for m in self._ITEM_HEALTH_METHODS)
 
+    # Commands whose ``boardPath`` names the board to work on. Before, such a path
+    # was accepted and then ignored: with nothing loaded, autoroute refused with
+    # "No board is loaded" even though boardPath was given, and with a different
+    # board loaded it routed that board and saved it over boardPath.
+    _BOARD_PATH_COMMANDS = {"autoroute", "export_dsn", "import_ses"}
+
+    def _load_board_named_by_params(
+        self, command: str, params: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Load ``params["boardPath"]`` when it is not the board this session holds.
+
+        The switch goes through ``_handle_open_board`` (board reference, every command
+        handler, disk signature, project path and symbol libraries, session pin), so
+        the whole interface moves to that board, as open_project would move it. Paths
+        are compared normalised against ``_authoritative_board_path()``, the session's
+        identity: in an IPC-pinned session the SWIG board can be missing, and its own
+        board must not read as "another board". Refused:
+
+        - when the loaded board holds changes that are not on disk (auto-save refused
+          after a mutation): switching would drop them. Save first, or reload to
+          discard;
+        - in an IPC-pinned session, for a board other than the one open in KiCad.
+
+        On a switch, ``_board_switch_note`` is set and the dispatcher adds
+        ``sessionBoardPath`` and ``boardSwitchWarning`` to the reply. Returns a failure
+        reply, else None.
+        """
+        if command not in self._BOARD_PATH_COMMANDS:
+            return None
+        board_path = params.get("boardPath")
+        if not board_path:
+            return None
+        target = self._normalize_board_path(board_path)
+        current = self._authoritative_board_path()
+        if current and target == self._normalize_board_path(current):
+            return None
+        if not os.path.isfile(str(board_path)):
+            return {
+                "success": False,
+                "message": f"Board file not found: {board_path}",
+                "errorDetails": "boardPath must name an existing .kicad_pcb file",
+            }
+        if getattr(self, "session_backend", None) == "ipc":
+            # The GUI owns this session's board; switching boards underneath it is
+            # the divergent-state problem of #223. The caller has to open the other
+            # project first.
+            return {
+                "success": False,
+                "message": f"{command}: boardPath names a board other than the one open in KiCad",
+                "errorDetails": (
+                    f"This session is pinned to the board open in KiCad "
+                    f"({self.session_board_path}). Call open_project on {board_path} first."
+                ),
+            }
+        # Refuse only for edits that exist nowhere but in memory. A board whose file changed
+        # on disk while memory is clean (diskChangedExternally) loses nothing by switching.
+        last_auto_save = getattr(self, "_last_auto_save_status", None) or {}
+        if current and last_auto_save.get("memChangesUnsaved"):
+            return {
+                "success": False,
+                "message": (
+                    f"{command}: the loaded board has changes that are not saved; "
+                    f"not switching to {board_path}"
+                ),
+                "errorDetails": (
+                    f"{current} holds edits that exist only in memory (auto-save was refused). "
+                    "Loading another board would drop them. Run save_project first to keep them, "
+                    "or reload_board / open_project to discard them, then call again."
+                ),
+            }
+        opened = self._handle_open_board({"boardPath": str(board_path)})
+        if not opened.get("success"):
+            return {
+                "success": False,
+                "message": f"Failed to load board {board_path}",
+                "errorDetails": opened.get("errorDetails") or opened.get("message"),
+            }
+        logger.info(f"{command}: loaded {board_path} (not the board this session held)")
+        self._board_switch_note = {
+            "boardPath": opened.get("boardPath", str(board_path)),
+            "warning": (
+                f"This session now holds {opened.get('boardPath', board_path)}"
+                + (f" instead of {current}" if current else "")
+                + ": commands without boardPath act on it."
+            ),
+        }
+        return None
+
     def _reload_stackup_file(self) -> bool:
         """Reload the board after set_stackup_layer writes its file.
 
@@ -2181,33 +2558,37 @@ class KiCADInterface(SchematicHandlersMixin):
         # and the dispatcher is the single owner of the session-pinning decision.
         result = self.handle_command("save_project", save_params)
         if result.get("success"):
+            # An IPC save wrote the GUI's board, not the SWIG fallback. Reload the
+            # fallback from the saved file before its signature is recorded below,
+            # or the next auto-save writes the stale copy over that file (#598).
+            saved_path = board_path or self._authoritative_board_path()
+            if result.get("_backend") == "ipc" and saved_path:
+                try:
+                    reloaded = self._safe_load_board(saved_path)
+                except Exception as exc:  # noqa: BLE001 - preserve IPC save success
+                    logger.warning(
+                        "IPC save succeeded, but SWIG reload failed for %s: %s",
+                        saved_path,
+                        exc,
+                    )
+                    reloaded = None
+                if reloaded is not None:
+                    self.board = reloaded
+                    self._update_command_handlers()
+                else:
+                    # The GUI owns the successfully saved file. Do not retain the
+                    # old SWIG board under the session path: that would recreate
+                    # the cross-backend divergence this session pin is intended
+                    # to prevent.
+                    self._clear_swig_board_state()
+                    result.setdefault("warnings", []).append(
+                        "Board was saved through IPC, but the SWIG fallback "
+                        "could not reload the saved file; the stale SWIG fallback "
+                        "was cleared"
+                    )
             if board_path:
-                # Save As changes the board identity. Keep both the SWIG fallback
-                # and the session pin aligned with the GUI's newly saved board.
-                if result.get("_backend") == "ipc":
-                    try:
-                        reloaded = self._safe_load_board(board_path)
-                    except Exception as exc:  # noqa: BLE001 - preserve IPC save success
-                        logger.warning(
-                            "IPC Save As succeeded, but SWIG reload failed for %s: %s",
-                            board_path,
-                            exc,
-                        )
-                        reloaded = None
-                    if reloaded is not None:
-                        self.board = reloaded
-                        self._update_command_handlers()
-                    else:
-                        # The GUI owns the successfully saved destination. Do not
-                        # retain the old SWIG board under the new session path: that
-                        # would recreate the cross-backend divergence this session
-                        # pin is intended to prevent.
-                        self._clear_swig_board_state()
-                        result.setdefault("warnings", []).append(
-                            "Board was saved through IPC, but the SWIG fallback "
-                            "could not reload the new path; the stale SWIG fallback "
-                            "was cleared"
-                        )
+                # Save As changes the board identity. Keep the session pin aligned
+                # with the GUI's newly saved board.
                 if result.get("_backend") == "ipc":
                     # A successful IPC Save As is itself authoritative evidence
                     # that the GUI owns the destination.  Do not re-probe and
@@ -2241,6 +2622,7 @@ class KiCADInterface(SchematicHandlersMixin):
 
     def _handle_is_dirty(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Report MCP's known disk/memory save state."""
+        self._connect_ipc_if_kicad_started()
         board_path = params.get("boardPath") or self._authoritative_board_path()
         state = self._dirty_state(board_path)
         return {"success": True, "boardPath": board_path, **state}
@@ -3340,7 +3722,14 @@ class KiCADInterface(SchematicHandlersMixin):
                 schematic_path,
             ]
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode == 0:
                 return {"success": True, "outputPath": output_path, "format": fmt}
@@ -3439,7 +3828,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -3521,7 +3917,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -3600,7 +4003,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -3668,7 +4078,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -3723,7 +4140,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -3793,7 +4217,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -3872,7 +4303,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -3977,7 +4415,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4081,7 +4526,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4184,7 +4636,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4285,7 +4744,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4411,7 +4877,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(board_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=300,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4494,7 +4967,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(schematic_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4575,7 +5055,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(schematic_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4650,7 +5137,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(schematic_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4726,7 +5220,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(schematic_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4798,7 +5299,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(schematic_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4875,7 +5383,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(schematic_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4930,7 +5445,14 @@ class KiCADInterface(SchematicHandlersMixin):
             cmd.append(schematic_path)
 
             logger.info(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode != 0:
                 return {
@@ -4986,7 +5508,14 @@ class KiCADInterface(SchematicHandlersMixin):
                     schematic_path,
                 ]
                 logger.info(f"Running: {' '.join(cmd)}")
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
+                )
 
                 if result.returncode != 0:
                     return {
@@ -5037,6 +5566,28 @@ class KiCADInterface(SchematicHandlersMixin):
     # ===================================================================
     # Schematic analysis tools (read-only)
     # ===================================================================
+
+    def _handle_check_schematic_legibility(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Report what a reader would trip over on one sheet (see schematic_legibility)."""
+        try:
+            from pathlib import Path
+
+            from commands.schematic_legibility import check_legibility
+
+            schematic_path = params.get("schematicPath")
+            if not schematic_path:
+                return {"success": False, "message": "schematicPath is required"}
+            if not Path(schematic_path).exists():
+                return {"success": False, "message": f"Schematic not found: {schematic_path}"}
+            result = check_legibility(Path(schematic_path), int(params.get("maxProblems", 200)))
+            return {
+                "success": True,
+                **result,
+                "message": f"{result['total']} legibility problem(s)",
+            }
+        except Exception as e:
+            logger.error(f"Error checking schematic legibility: {e}")
+            return {"success": False, "message": str(e)}
 
     def _handle_find_overlapping_elements(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Detect spatially overlapping symbols, wires, and labels"""
@@ -5176,7 +5727,7 @@ class KiCADInterface(SchematicHandlersMixin):
             if prompt_text:
                 prompt_filename = f"PROMPT_step{step}_{ts}.md" if step else f"PROMPT_{ts}.md"
                 prompt_file = logs_dir / prompt_filename
-                prompt_file.write_text(prompt_text, encoding="utf-8")
+                prompt_file.write_bytes(prompt_text.encode("utf-8"))
                 logger.info(f"Prompt saved: {prompt_file}")
 
             # Copy current MCP session log into logs/ before snapshotting
@@ -5201,7 +5752,7 @@ class KiCADInterface(SchematicHandlersMixin):
                 session_lines = all_lines[session_start:]
                 log_filename = f"mcp_log_step{step}_{ts}.txt" if step else f"mcp_log_{ts}.txt"
                 mcp_log_dest = logs_dir / log_filename
-                with open(mcp_log_dest, "w", encoding="utf-8") as f:
+                with open(mcp_log_dest, "w", encoding="utf-8", newline="") as f:
                     f.writelines(session_lines)
                 logger.info(f"MCP session log saved: {mcp_log_dest} ({len(session_lines)} lines)")
 
@@ -5329,6 +5880,8 @@ print("ok")
                     capture_output=True,
                     text=True,
                     timeout=60,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 if result.returncode == 0 and "ok" in result.stdout:
                     # Reload board after subprocess modified it
@@ -5519,6 +6072,129 @@ print("ok")
             logger.error(f"IPC add_via error: {e}")
             return {"success": False, "message": str(e)}
 
+    def _ipc_route_pad_to_pad(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """IPC handler for route_pad_to_pad - routes between live pad positions (#597).
+
+        Same parameters and reply as the SWIG route_pad_to_pad; the tracks and
+        via go through the IPC route_trace and add_via handlers.
+        """
+        try:
+            from_ref = params.get("fromRef")
+            from_pad = str(params.get("fromPad", ""))
+            to_ref = params.get("toRef")
+            to_pad = str(params.get("toPad", ""))
+            layer = params.get("layer", "F.Cu")
+            width = params.get("width")
+            net = params.get("net")
+
+            if not from_ref or not from_pad or not to_ref or not to_pad:
+                return {
+                    "success": False,
+                    "message": "Missing parameters",
+                    "errorDetails": "fromRef, fromPad, toRef, toPad are all required",
+                }
+
+            components = {}
+            for ref in (from_ref, to_ref):
+                component = self.ipc_board_api.get_component_pads(ref)
+                if component is None:
+                    return {
+                        "success": False,
+                        "message": f"Component not found: {ref}",
+                        "errorDetails": f"'{ref}' does not exist on the board",
+                    }
+                components[ref] = component
+
+            def find_pad(ref: str, number: str) -> Optional[Dict[str, Any]]:
+                return next((p for p in components[ref]["pads"] if p["number"] == number), None)
+
+            start_pad = find_pad(from_ref, from_pad)
+            end_pad = find_pad(to_ref, to_pad)
+            if not start_pad:
+                return {
+                    "success": False,
+                    "message": f"Pad not found: {from_ref} pad {from_pad}",
+                    "errorDetails": f"Check pad number for {from_ref}",
+                }
+            if not end_pad:
+                return {
+                    "success": False,
+                    "message": f"Pad not found: {to_ref} pad {to_pad}",
+                    "errorDetails": f"Check pad number for {to_ref}",
+                }
+
+            sx, sy = start_pad["position"]["x"], start_pad["position"]["y"]
+            ex, ey = end_pad["position"]["x"], end_pad["position"]["y"]
+            if not net:
+                net = start_pad["net"] or end_pad["net"] or ""
+
+            # As in SWIG: the footprint's side decides the copper layer of its pads.
+            start_layer = components[from_ref]["layer"]
+            end_layer = components[to_ref]["layer"]
+            copper_layers = {"F.Cu", "B.Cu"}
+            needs_via = (
+                start_layer in copper_layers
+                and end_layer in copper_layers
+                and start_layer != end_layer
+            )
+
+            def trace(x1: float, y1: float, x2: float, y2: float, on: str) -> Dict[str, Any]:
+                request: Dict[str, Any] = {
+                    "start": {"x": x1, "y": y1, "unit": "mm"},
+                    "end": {"x": x2, "y": y2, "unit": "mm"},
+                    "layer": on,
+                    "net": net,
+                }
+                if width is not None:
+                    request["width"] = width
+                return self._ipc_route_trace(request)
+
+            if needs_via:
+                via_x, via_y = sx, (sy + ey) / 2
+                steps = {
+                    "track to via": trace(sx, sy, via_x, via_y, start_layer),
+                    "via": self._ipc_add_via(
+                        {
+                            "position": {"x": via_x, "y": via_y, "unit": "mm"},
+                            "net": net,
+                            "from_layer": start_layer,
+                            "to_layer": end_layer,
+                        }
+                    ),
+                    "track from via": trace(via_x, via_y, ex, ey, end_layer),
+                }
+                failed = [name for name, step in steps.items() if not step.get("success")]
+                route = f"{from_ref}.{from_pad} → via → {to_ref}.{to_pad}"
+                result: Dict[str, Any] = {
+                    "success": not failed,
+                    "message": (
+                        f"Routed {route} (net: {net}, via at {via_x:.2f},{via_y:.2f})"
+                        if not failed
+                        else f"Failed to route {route}"
+                    ),
+                    "via_added": bool(steps["via"].get("success")),
+                    "via_position": {"x": via_x, "y": via_y},
+                }
+                if failed:
+                    added = [name for name in steps if name not in failed]
+                    result["errorDetails"] = f"Not added: {', '.join(failed)}" + (
+                        f"; added: {', '.join(added)}" if added else ""
+                    )
+            else:
+                result = trace(sx, sy, ex, ey, layer if layer else start_layer)
+
+            if result.get("success"):
+                result["fromPad"] = {"ref": from_ref, "pad": from_pad, "x": sx, "y": sy}
+                result["toPad"] = {"ref": to_ref, "pad": to_pad, "x": ex, "y": ey}
+            return result
+        except Exception as e:
+            logger.error(f"IPC route_pad_to_pad error: {e}")
+            return {
+                "success": False,
+                "message": "Failed to route pad to pad",
+                "errorDetails": str(e),
+            }
+
     def _ipc_add_net(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """IPC handler for add_net"""
         # Note: Net creation via IPC is limited - nets are typically created
@@ -5624,6 +6300,19 @@ print("ok")
             logger.error(f"IPC add_copper_pour error: {e}")
             return {"success": False, "message": str(e)}
 
+    def _ipc_add_copper_keepout(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a copper-fill keepout in the live PCB editor only."""
+        try:
+            return self.ipc_board_api.add_copper_keepout(
+                board_path=params.get("boardPath"),
+                name=params.get("name"),
+                layers=params.get("layers"),
+                points=params.get("points"),
+            )
+        except Exception as error:
+            logger.error("IPC add_copper_keepout error: %s", error)
+            return {"success": False, "message": str(error)}
+
     def _ipc_refill_zones(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """IPC handler for refill_zones - refills all zones with real-time UI update"""
         try:
@@ -5649,9 +6338,22 @@ print("ok")
             layer = params.get("layer", "F.SilkS")
             size = params.get("size", 1.0)
             rotation = params.get("rotation", 0)
+            style = params.get("style") or "normal"
+            if style not in TEXT_STYLES:
+                return {
+                    "success": False,
+                    "message": f"style must be one of {', '.join(TEXT_STYLES)}, got {style!r}",
+                }
 
             success = self.ipc_board_api.add_text(
-                text=text, x=x, y=y, layer=layer, size=size, rotation=rotation
+                text=text,
+                x=x,
+                y=y,
+                layer=layer,
+                size=size,
+                rotation=rotation,
+                bold=style == "bold",
+                italic=style == "italic",
             )
 
             return {
@@ -5964,11 +6666,30 @@ print("ok")
             return {"success": False, "message": str(e)}
 
     def _ipc_delete_trace(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """IPC handler for delete_trace - Note: IPC doesn't support direct trace deletion yet"""
-        # IPC API doesn't have a direct delete track method
-        # Fall back to SWIG for this operation
-        logger.info("delete_trace: Falling back to SWIG (IPC doesn't support trace deletion)")
-        return self.routing_commands.delete_trace(params)
+        """IPC handler for delete_trace - deletes from the live KiCad board (#553).
+
+        This used to call the SWIG delete_trace, which edited the server's
+        own copy of the board while KiCad kept the track, and the dispatcher
+        still labelled the reply as a realtime IPC success. A "move" done as
+        delete + route_trace then left the old copper in place and shorted
+        nets on the live board.
+        """
+        try:
+            if not hasattr(self.ipc_board_api, "delete_tracks"):
+                return {
+                    "success": False,
+                    "message": "IPC backend does not support trace deletion on this installation",
+                }
+            return self.ipc_board_api.delete_tracks(
+                uuid=params.get("traceUuid"),
+                position=params.get("position"),
+                net_name=params.get("net"),
+                layer=params.get("layer"),
+                include_vias=bool(params.get("includeVias", False)),
+            )
+        except Exception as e:
+            logger.error(f"IPC delete_trace error: {e}")
+            return {"success": False, "message": str(e)}
 
     def _ipc_query_traces(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """IPC handler for query_traces - reads traces from the live KiCAD board."""
@@ -6098,7 +6819,12 @@ print("ok")
             # but Claude sends rectangle/rounded_rectangle as shape+width+height.
             # Fall back to the SWIG path which correctly handles both shapes.
             logger.info(f"_ipc_add_board_outline: delegating {shape} to SWIG path")
-            return self.board_commands.add_board_outline(params)
+            result = self.board_commands.add_board_outline(params)
+            # The SWIG path edits the server's board copy, not the live board;
+            # the tag stops the dispatcher reporting it as realtime (#553).
+            if isinstance(result, dict):
+                result["_backend"] = "swig"
+            return result
 
         try:
             from kipy.board_types import BoardSegment
@@ -6276,6 +7002,45 @@ print("ok")
         except Exception as e:
             logger.error(f"IPC get_component_properties error: {e}")
             return {"success": False, "message": str(e), "_no_open_document": True}
+
+    def _ipc_get_component_pads(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """IPC handler for get_component_pads - reads pads from the live KiCad board (#597)."""
+        reference = params.get("reference")
+        if not reference:
+            return {
+                "success": False,
+                "message": "Missing reference",
+                "errorDetails": "reference parameter is required",
+            }
+        try:
+            component = self.ipc_board_api.get_component_pads(reference)
+        except Exception as e:
+            logger.error(f"IPC get_component_pads error: {e}")
+            return {
+                "success": False,
+                "message": "Failed to get component pads",
+                "errorDetails": str(e),
+                "_no_open_document": not self._ipc_has_open_board(),
+            }
+        if component is None:
+            if not self._ipc_has_open_board():
+                return {
+                    "success": False,
+                    "message": "No board open in the live KiCad",
+                    "_no_open_document": True,
+                }
+            return {
+                "success": False,
+                "message": "Component not found",
+                "errorDetails": f"Could not find component: {reference}",
+            }
+        return {
+            "success": True,
+            "reference": reference,
+            "componentPosition": component["componentPosition"],
+            "padCount": len(component["pads"]),
+            "pads": component["pads"],
+        }
 
     def _ipc_set_footprint_type(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """IPC handler for set_footprint_type.
@@ -6927,7 +7692,7 @@ def main() -> None:
                                 "serverInfo": {
                                     "name": "kicad-mcp-server",
                                     "title": "KiCAD PCB Design Assistant",
-                                    "version": "2.9.0",
+                                    "version": "2.10.0",
                                 },
                                 "instructions": "AI-assisted PCB design with KiCAD. Use tools to create projects, design boards, place components, route traces, and export manufacturing files.",
                             },

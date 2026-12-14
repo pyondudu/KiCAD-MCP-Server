@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from utils.subprocess_flags import windows_no_console_flags
+
 IU_PER_MM = 1_000_000
 
 
@@ -127,7 +129,12 @@ def compare_vias(reference: List[Via], current: List[Via]) -> Dict[str, Any]:
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=60
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+        creationflags=windows_no_console_flags(),
     )
 
 
@@ -177,6 +184,8 @@ def reference_file(board_path: str, reference: str, tmpdir: str) -> Tuple[Option
         ["git", "-C", str(board.parent), "show", f"{sha}:{rel}"],
         capture_output=True,
         timeout=60,
+        stdin=subprocess.DEVNULL,
+        creationflags=windows_no_console_flags(),
     )
     if shown.returncode != 0:
         return None, (

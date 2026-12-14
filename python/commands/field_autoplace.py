@@ -364,7 +364,8 @@ def autoplace_reference_fields(
         new_block = autoplace_fields(block, content, pins)
         if new_block == block:
             return False
-        path.write_text(content[:start] + new_block + content[end + 1 :], encoding="utf-8")
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content[:start] + new_block + content[end + 1 :])
         return True
     except Exception as e:
         logger.warning(f"Field autoplace skipped for {reference}: {e}")

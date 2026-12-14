@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pcbnew
-from commands.routing import persist_net_assignment_to_project
+from commands.routing import (
+    persist_net_assignment_to_project,
+    register_membership_in_project_settings,
+    set_net_class_in_memory,
+)
 from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
 from utils.kicad_dru import (
     build_layer_constraint_rule,
@@ -18,6 +22,7 @@ from utils.kicad_dru import (
     resolve_dru_path,
     rule_name_for_layer,
 )
+from utils.subprocess_flags import windows_no_console_flags
 
 logger = logging.getLogger("kicad_interface")
 
@@ -417,7 +422,7 @@ class DesignRuleCommands:
         """Assign an existing net to an existing net class.
 
         Mirrors ``RoutingCommands.create_netclass``'s dual-write shape: a
-        best-effort in-memory ``NETINFO_ITEM.SetClass`` for the live SWIG
+        best-effort in-memory ``NETINFO_ITEM.SetNetClass`` for the live SWIG
         session, plus a durable write to the project's
         ``net_settings.netclass_assignments`` (KiCad 7+ net-class membership
         lives in ``.kicad_pro``, not the ``.kicad_pcb`` the SWIG board save
@@ -473,7 +478,7 @@ class DesignRuleCommands:
 
             in_memory_warning = None
             try:
-                net.SetClass(resolved)
+                set_net_class_in_memory(net, resolved)
             except Exception as exc:
                 in_memory_warning = f"in-memory net class assignment failed: {exc}"
                 logger.warning("assign_net_to_class: %s", in_memory_warning)
@@ -487,8 +492,13 @@ class DesignRuleCommands:
                 pro_path = None
 
             persist = persist_net_assignment_to_project(pro_path, net_name, class_name)
+            registration_warning = register_membership_in_project_settings(
+                self.board, net_name, class_name, pro_path
+            )
 
-            warnings = [w for w in (in_memory_warning, persist.get("warning")) if w]
+            warnings = [
+                w for w in (in_memory_warning, registration_warning, persist.get("warning")) if w
+            ]
             if in_memory_warning and not persist.get("persisted"):
                 # Neither the live board nor the project file received the assignment.
                 return {
@@ -732,7 +742,9 @@ class DesignRuleCommands:
                 }
 
             # Create temporary JSON output file
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
+            with tempfile.NamedTemporaryFile(
+                mode="w", newline="", suffix=".json", delete=False
+            ) as tmp:
                 json_output = tmp.name
 
             try:
@@ -764,6 +776,8 @@ class DesignRuleCommands:
                     capture_output=True,
                     text=True,
                     timeout=timeout_sec,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
 
                 if result.returncode != 0:
@@ -813,7 +827,7 @@ class DesignRuleCommands:
                 violations_file = os.path.join(board_dir, f"{board_name}_drc_violations.json")
 
                 # Always save violations to JSON file (for large result sets)
-                with open(violations_file, "w", encoding="utf-8") as f:
+                with open(violations_file, "w", encoding="utf-8", newline="") as f:
                     json.dump(
                         {
                             "board": board_file,
@@ -844,7 +858,13 @@ class DesignRuleCommands:
                         *drc_flags,
                         board_file,
                     ]
-                    subprocess.run(cmd_report, capture_output=True, timeout=timeout_sec)
+                    subprocess.run(
+                        cmd_report,
+                        capture_output=True,
+                        timeout=timeout_sec,
+                        stdin=subprocess.DEVNULL,
+                        creationflags=windows_no_console_flags(),
+                    )
 
                 # Return summary only (not full violations list)
                 return {
@@ -904,6 +924,8 @@ class DesignRuleCommands:
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 cls._refill_support[kicad_cli] = "--refill-zones" in (h.stdout or "") + (
                     h.stderr or ""
@@ -930,12 +952,17 @@ class DesignRuleCommands:
         It is only passed when this kicad-cli supports it (KiCad 10+).
         ``schematicParity`` (default False) adds the schematic-vs-board check; it needs the
         project's schematic next to the board.
+        ``includeWarnings`` (default True, from the JSON-RPC schema): False passes
+        ``--severity-error`` so only errors are reported; kicad-cli reports errors
+        and warnings by default.
         """
         flags = []
         if params.get("refillZones", True) and refill_supported:
             flags.append("--refill-zones")
         if params.get("schematicParity", False):
             flags.append("--schematic-parity")
+        if params.get("includeWarnings", True) is False:
+            flags.append("--severity-error")
         return flags
 
     @classmethod

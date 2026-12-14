@@ -24,15 +24,18 @@ import pcbnew
 import sexpdata
 from commands.library_schematic import LibraryManager as SchematicLibraryManager
 from commands.schematic import SchematicLoadError, SchematicManager
+from commands.schematic_paper import normalize_paper, set_paper
 from commands.wire_manager import WireManager
 from utils.board_items import clone_footprint, delete_board_item
 from utils.interactive_schematic import reload_kicad_schematic
 from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
+from utils.power_reference import resolve_placement_reference
 from utils.project_settings_guard import preserve_project_settings
 from utils.sexpr_format import QUOTED_VALUE
 from utils.sexpr_format import dumps as kicad_dumps
 from utils.sexpr_format import escape_sexpr_string, unescape_sexpr_string
 from utils.skip_items import skip_items
+from utils.subprocess_flags import windows_no_console_flags
 from utils.symbol_instances import annotate_sheet, instance_report
 
 logger = logging.getLogger("kicad_interface")
@@ -167,6 +170,8 @@ def _svg_to_png(svg_path: str, width: int, height: int) -> Optional[bytes]:
             ],
             capture_output=True,
             timeout=60,
+            stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if r.returncode == 0 and out_path.exists():
             with open(out_path, "rb") as f:
@@ -179,6 +184,8 @@ def _svg_to_png(svg_path: str, width: int, height: int) -> Optional[bytes]:
             ["convert", "-density", "150", svg_path, "-resize", f"{width}x{height}", str(out_path)],
             capture_output=True,
             timeout=60,
+            stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         if r.returncode == 0 and out_path.exists():
             with open(out_path, "rb") as f:
@@ -248,7 +255,11 @@ class SchematicHandlersMixin:
 
             sch_path = path if path and path != "." else None
             schematic = SchematicManager.create_schematic(
-                project_name, path=sch_path, metadata=metadata
+                project_name,
+                path=sch_path,
+                metadata=metadata,
+                paper=params.get("paper"),
+                portrait=bool(params.get("portrait", False)),
             )
             # Resolve the saved file path the same way create_schematic does: when
             # `path` is already a full ".kicad_sch" file path, use it directly;
@@ -311,18 +322,6 @@ class SchematicHandlersMixin:
             comp_type = component.get("type", "R")
             library = component.get("library", "Device")
             reference = component.get("reference", "X?")
-            value = component.get("value", comp_type)
-            footprint = component.get("footprint", "")
-            x = component.get("x", 0)
-            y = component.get("y", 0)
-            unit = component.get("unit", 1)
-            # The TS layer puts these inside `component` alongside x/y/unit
-            # (src/tools/schematic.ts). Dropping them here silently ignored the
-            # documented angle/mirrorY arguments, so every symbol landed at 0°
-            # and callers had to follow up with rotate_schematic_component.
-            angle = component.get("angle", 0)
-            mirror_y = bool(component.get("mirrorY", False))
-
             # Derive project path from schematic path for project-local library resolution.
             # Walk up from the schematic file to find the directory that owns the project
             # (contains sym-lib-table or a .kicad_pro file).  Schematics stored in a
@@ -336,6 +335,28 @@ class SchematicHandlersMixin:
                     break
 
             loader = DynamicSymbolLoader(project_path=derived_project_path)
+
+            # Power symbols (#524) placed without a reference, or with the
+            # "#PWR?" placeholder, get the next unused #PWRnn in the project
+            # (power:PWR_FLAG: #FLGnn); a non-power symbol without a
+            # reference is refused. Shared with the batch tools.
+            reference, reference_error = resolve_placement_reference(
+                loader, schematic_file, library, comp_type, reference
+            )
+            if reference_error is not None:
+                return {"success": False, "message": reference_error}
+            value = component.get("value", comp_type)
+            footprint = component.get("footprint", "")
+            x = component.get("x", 0)
+            y = component.get("y", 0)
+            unit = component.get("unit", 1)
+            # The TS layer puts these inside `component` alongside x/y/unit
+            # (src/tools/schematic.ts). Dropping them here silently ignored the
+            # documented angle/mirrorY arguments, so every symbol landed at 0°
+            # and callers had to follow up with rotate_schematic_component.
+            angle = component.get("angle", 0)
+            mirror_y = bool(component.get("mirrorY", False))
+
             loader.add_component(
                 schematic_file,
                 library,
@@ -510,7 +531,7 @@ class SchematicHandlersMixin:
                     trim_start -= 1
                 content = content[:trim_start] + content[b_end + 1 :]
 
-            with open(sch_file, "w", encoding="utf-8") as f:
+            with open(sch_file, "w", encoding="utf-8", newline="") as f:
                 f.write(content)
 
             deleted_count = len(blocks_to_delete)
@@ -673,7 +694,7 @@ class SchematicHandlersMixin:
             if doomed_indices:
                 for i in reversed(doomed_indices):
                     del sch_data[i]
-                with open(sch_file, "w", encoding="utf-8") as f:
+                with open(sch_file, "w", encoding="utf-8", newline="") as f:
                     f.write(kicad_dumps(sch_data))
                 logger.info(
                     "Deleted %d dangling label(s) at removed pin positions",
@@ -970,7 +991,7 @@ class SchematicHandlersMixin:
 
             content = content[:block_start] + block_text + content[block_end + 1 :]
 
-            with open(sch_file, "w", encoding="utf-8") as f:
+            with open(sch_file, "w", encoding="utf-8", newline="") as f:
                 f.write(content)
 
             changes: Dict[str, Any] = {
@@ -1554,7 +1575,14 @@ class SchematicHandlersMixin:
             if params.get("blackAndWhite"):
                 cmd.insert(-1, "--black-and-white")
 
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
 
             if result.returncode == 0:
                 return {"success": True, "file": {"path": output_path}}
@@ -1750,7 +1778,9 @@ class SchematicHandlersMixin:
                 )
                 out = {}
                 for pin_num, coords in all_pins.items():
-                    entry = {"x": coords[0], "y": coords[1]}
+                    # Rounded to KiCad's schematic resolution (0.0001 mm), so the values
+                    # read the same as the file: 439.42, not 439.41999999999996 (#521).
+                    entry = {"x": round(coords[0], 4), "y": round(coords[1], 4)}
                     if pin_num in pins_def:
                         entry["name"] = pins_def[pin_num].get("name", pin_num)
                         entry["angle"] = locator.get_pin_angle(sch, ref, pin_num) or 0
@@ -1825,7 +1855,14 @@ class SchematicHandlersMixin:
                     "--no-background-color",
                     schematic_path,
                 ]
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
+                )
 
                 if result.returncode != 0:
                     return {
@@ -2320,7 +2357,7 @@ class SchematicHandlersMixin:
 
             WireManager.sync_junctions(sch_data)
 
-            with open(schematic_path, "w", encoding="utf-8") as f:
+            with open(schematic_path, "w", encoding="utf-8", newline="") as f:
                 f.write(kicad_dumps(sch_data))
 
             return {
@@ -2419,7 +2456,7 @@ class SchematicHandlersMixin:
 
             WireManager.sync_junctions(sch_data)
 
-            with open(schematic_path, "w", encoding="utf-8") as f:
+            with open(schematic_path, "w", encoding="utf-8", newline="") as f:
                 f.write(kicad_dumps(sch_data))
 
             # Fields keep their old spot and angle otherwise: rotating a
@@ -2506,8 +2543,7 @@ class SchematicHandlersMixin:
             deleted = WireManager.delete_wire(Path(schematic_path), start_point, end_point)
             if deleted:
                 return {"success": True}
-            else:
-                return {"success": False, "message": "No matching wire found"}
+            return self._delete_wire_miss(Path(schematic_path), start_point, end_point)
 
         except Exception as e:
             logger.error(f"Error deleting schematic wire: {e}")
@@ -2515,6 +2551,52 @@ class SchematicHandlersMixin:
 
             logger.error(traceback.format_exc())
             return {"success": False, "message": str(e)}
+
+    @staticmethod
+    def _delete_wire_miss(
+        schematic_path: Any, start_point: List[float], end_point: List[float]
+    ) -> Dict[str, Any]:
+        """Explain a delete_schematic_wire miss (#521).
+
+        A delete removes one stored segment whose two end points are both within 0.5 mm of
+        start and end. The usual misses are a run KiCad split into several segments (at a
+        junction or a T) and a point that is not where the wire is stored, so list the
+        segments at each point with their stored coordinates.
+        """
+        from commands.wire_manager import WireManager
+
+        at_start = WireManager.wires_touching(schematic_path, start_point)
+        at_end = WireManager.wires_touching(schematic_path, end_point)
+
+        def fmt(point: Any) -> str:
+            return f"({point['x']:g}, {point['y']:g})"
+
+        def describe(label: str, point: List[float], wires: List[Dict[str, Any]]) -> str:
+            where = f"({float(point[0]):g}, {float(point[1]):g})"
+            if not wires:
+                return f"No wire touches {label} {where}."
+            parts = [
+                f"{fmt(w['start'])} -> {fmt(w['end'])}"
+                + (" (passes through)" if w["at"] == "middle" else "")
+                for w in wires
+            ]
+            return f"Wires at {label} {where}: " + "; ".join(parts) + "."
+
+        message = (
+            "No matching wire found. A delete removes one wire segment whose two stored end "
+            "points are both within 0.5 mm of start and end (in either order); a run split "
+            "into several segments at a junction or a T has to be deleted one segment at a "
+            "time. "
+            + describe("start", start_point, at_start)
+            + " "
+            + describe("end", end_point, at_end)
+        )
+        return {
+            "success": False,
+            "message": message,
+            "wiresAtStart": at_start,
+            "wiresAtEnd": at_end,
+        }
 
     def _handle_delete_schematic_net_label(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Delete a net label from the schematic"""
@@ -2630,7 +2712,7 @@ class SchematicHandlersMixin:
                 rotation = at_entry[3] if len(at_entry) > 3 else 0
                 item[at_idx] = [_SYM_AT, float(new_x), float(new_y), rotation]
 
-                with open(schematic_path, "w", encoding="utf-8") as f:
+                with open(schematic_path, "w", encoding="utf-8", newline="") as f:
                     f.write(kicad_dumps(sch_data))
 
                 return {
@@ -2693,7 +2775,14 @@ class SchematicHandlersMixin:
                 if params.get("blackAndWhite"):
                     cmd.append("--black-and-white")
 
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
+                )
 
                 if result.returncode != 0:
                     return {
@@ -2838,6 +2927,28 @@ class SchematicHandlersMixin:
 
             logger.error(traceback.format_exc())
             return {"success": False, "message": str(e)}
+
+    def _handle_set_schematic_paper(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Set a schematic sheet's paper size (A4, A3, USLetter, ...) and orientation."""
+        schematic_path = params.get("schematicPath")
+        if not schematic_path:
+            return {"success": False, "message": "schematicPath is required"}
+        sch_file = Path(schematic_path)
+        if not sch_file.exists():
+            return {"success": False, "message": f"Schematic not found: {schematic_path}"}
+        portrait = bool(params.get("portrait", False))
+        try:
+            set_paper(sch_file, str(params.get("paper", "")), portrait)
+        except ValueError as e:
+            return {"success": False, "message": str(e)}
+        paper = normalize_paper(str(params["paper"]))
+        orientation = "portrait" if portrait else "landscape"
+        return {
+            "success": True,
+            "message": f"Paper set to {paper} {orientation}",
+            "paper": paper,
+            "portrait": portrait,
+        }
 
     def _handle_add_schematic_text(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Add a free-form text annotation (SCH_TEXT) to a schematic."""
@@ -3002,7 +3113,7 @@ class SchematicHandlersMixin:
                     "message": f"Sheet '{sheet_name}' not found in {schematic_path}",
                 }
 
-            with open(sch_file, "w", encoding="utf-8") as f:
+            with open(sch_file, "w", encoding="utf-8", newline="") as f:
                 f.write(modified)
 
             return {
@@ -3042,7 +3153,9 @@ class SchematicHandlersMixin:
                     "errorDetails": "Install KiCAD 8.0+ or add kicad-cli to PATH.",
                 }
 
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tmp:
+            with tempfile.NamedTemporaryFile(
+                mode="w", newline="", suffix=".json", delete=False
+            ) as tmp:
                 json_output = tmp.name
 
             try:
@@ -3058,7 +3171,14 @@ class SchematicHandlersMixin:
                 ]
                 logger.info(f"Running ERC command: {' '.join(cmd)}")
 
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
+                )
 
                 # kicad-cli returns non-zero when ERC violations are found —
                 # this is normal, not an error.  Only fail when no JSON was
@@ -3403,9 +3523,50 @@ class SchematicHandlersMixin:
 
             schematic_path = params.get("schematicPath")
             board_path = params.get("boardPath")
+            # dryRun: compute every change on a board loaded from disk and
+            # report it, without saving or touching the loaded board. The
+            # sync overwrites board values and fields with the schematic's;
+            # on a board edited after its last sync that discards data, so an
+            # agent should be able to see the list before it happens.
+            dry_run = bool(params.get("dryRun"))
+            warnings: List[str] = []
+
+            # With the board open in KiCad (session pinned to IPC) this tool
+            # writes the file underneath the GUI, and KiCad's next save
+            # overwrites it. Swapping and deleting parts that way loses
+            # them, so both options are refused there; a preview is fine.
+            wanted = [p for p in ("replaceFootprints", "deleteUnusedFootprints") if params.get(p)]
+            if wanted and not dry_run and getattr(self, "session_backend", None) == "ipc":
+                return {
+                    "success": False,
+                    "message": (
+                        f"{' and '.join(wanted)} refused: the board is open in KiCad "
+                        "(session pinned to IPC), and KiCad's next save would overwrite "
+                        "the swaps and deletions. Close the board in KiCad and reopen "
+                        "the project, or preview with dryRun."
+                    ),
+                }
 
             # Determine board to work with
             board = None
+            if dry_run and not board_path and self.board:
+                board_path = self.board.GetFileName()
+                if not board_path:
+                    # Nothing on disk to preview against, and a preview must
+                    # not touch the loaded board: the branch below would run
+                    # the sync on it in memory.
+                    return {
+                        "success": False,
+                        "dryRun": True,
+                        "message": (
+                            "dryRun needs a board file: the loaded board has no file name. "
+                            "Save it first (save_board) or pass boardPath."
+                        ),
+                    }
+                warnings.append(
+                    "dryRun previews against the board file on disk; unsaved edits to the "
+                    "loaded board are not included."
+                )
             if board_path:
                 board = self._safe_load_board(board_path)
                 if board is None:
@@ -3451,7 +3612,6 @@ class SchematicHandlersMixin:
             # geometric walker is only a fallback when kicad-cli is missing:
             # it disagrees with KiCad across sheet boundaries (see
             # utils/kicad_netlist.py).
-            warnings: List[str] = []
             sheets_scanned: list = []
             netlist = None
             kicad_cli = self._find_kicad_cli_static()
@@ -3481,6 +3641,12 @@ class SchematicHandlersMixin:
             # ("Update PCB from Schematic"), but our previous implementation
             # only mutated nets, leaving newly-added schematic symbols with no
             # PCB footprint at all.
+            # A re-annotated schematic first: KiCad matches footprints by
+            # symbol path and renames them in place, so R203 -> R299 is a
+            # rename, not a missing R299 plus an unused R203.
+            renamed_footprints = self._rename_footprints_by_symbol_path(
+                board, netlist.components if netlist else []
+            )
             added_footprints, skipped_footprints = self._add_missing_footprints_from_schematic(
                 board, schematic_path, components=netlist.components if netlist else None
             )
@@ -3490,6 +3656,27 @@ class SchematicHandlersMixin:
             updated_footprints, footprint_changes = self._update_footprints_from_symbols(
                 board, netlist.components if netlist else []
             )
+            # KiCad's two opt-in "Update PCB from Schematic" options. Both need
+            # the netlist's component list, so the built-in fallback skips them.
+            replaced_footprints: List[Dict[str, str]] = []
+            if params.get("replaceFootprints") and footprint_changes:
+                if netlist is None:
+                    warnings.append("replaceFootprints needs kicad-cli's netlist; not applied.")
+                else:
+                    replaced_footprints, footprint_changes = self._replace_footprints(
+                        board, footprint_changes, schematic_path
+                    )
+            deleted_footprints: List[str] = []
+            kept_footprints: List[Dict[str, str]] = []
+            if params.get("deleteUnusedFootprints"):
+                if netlist is None:
+                    warnings.append(
+                        "deleteUnusedFootprints needs kicad-cli's netlist; not applied."
+                    )
+                else:
+                    deleted_footprints, kept_footprints = self._delete_footprints_without_symbols(
+                        board, netlist.components
+                    )
 
             # Add all nets to board
             netinfo = board.GetNetInfo()
@@ -3511,6 +3698,10 @@ class SchematicHandlersMixin:
             # old net name -> new net names its pads moved to (for renames)
             moved: Dict[str, set] = {}
             cleared_pads = []
+            # Pads whose net actually changes: "R1/2: OLD -> NEW" ("" = no net).
+            # pads_assigned counts every matched pad, changed or not, so a
+            # resync of an up-to-date board reports 333 assigned and 0 changed.
+            changed_pads: List[str] = []
             netlist_refs = {r for r, _ in pad_net_map} if netlist is not None else set()
             for fp in board.GetFootprints():
                 ref = fp.GetReference()
@@ -3520,9 +3711,11 @@ class SchematicHandlersMixin:
                     if key in pad_net_map:
                         net_name = pad_net_map[key]
                         if nets_by_name.has_key(net_name):
-                            old_name = pad.GetNetname()
-                            if old_name and old_name != net_name:
-                                moved.setdefault(old_name, set()).add(net_name)
+                            old = pad.GetNetname() if pad.GetNetCode() > 0 else ""
+                            if old != net_name:
+                                changed_pads.append(f"{ref}/{pad_num}: {old!r} -> {net_name!r}")
+                                if old:
+                                    moved.setdefault(old, set()).add(net_name)
                             pad.SetNet(nets_by_name[net_name])
                             assigned_pads += 1
                     elif ref in netlist_refs and str(pad_num) and pad.GetNetCode() > 0:
@@ -3533,19 +3726,21 @@ class SchematicHandlersMixin:
 
             renamed_nets = self._carry_renamed_nets(board, moved, set(net_names))
 
-            with preserve_project_settings(board_path):
-                board.Save(board_path)
+            if not dry_run:
+                with preserve_project_settings(board_path):
+                    board.Save(board_path)
 
-            # If board was loaded fresh, update internal reference
-            if params.get("boardPath"):
-                self.board = board
-                self._update_command_handlers()
+                # If board was loaded fresh, update internal reference
+                if params.get("boardPath"):
+                    self.board = board
+                    self._update_command_handlers()
+
             # This handler wrote the board file itself. Record that write as
             # ours: sync_schematic_to_board is a board-mutating command, so an
             # auto-save follows it, and with the pre-sync signature still on
             # record that auto-save -- and every later one -- refused to save,
             # reporting the file as "changed externally".
-            if board is self.board:
+            if board is self.board and not dry_run:
                 self._record_board_signature()
 
             logger.info(
@@ -3556,10 +3751,11 @@ class SchematicHandlersMixin:
             # Net-(REF-PadN) name), so an unmatched pad is one the schematic
             # does not wire at all, or a pad the symbol does not have. Report
             # all of them: a ten-entry sample buried a 25-pad failure (#400).
+            # In a preview the warnings below describe what the sync would do.
             if footprint_changes:
                 warnings.append(
                     f"{len(footprint_changes)} footprint(s) differ from their symbol's footprint "
-                    "and were not swapped: "
+                    "and are not swapped (pass replaceFootprints to swap them): "
                     + ", ".join(
                         f"{c['reference']} ({c['board']} -> {c['schematic']})"
                         for c in footprint_changes
@@ -3587,18 +3783,39 @@ class SchematicHandlersMixin:
                     sheet_names.append(Path(p).relative_to(root_dir).as_posix())
                 except ValueError:
                     sheet_names.append(Path(p).name)
+            counts = (
+                f"{len(added_footprints)} footprints added, {len(added_nets)} nets added, "
+                f"{len(changed_pads)} pad nets changed, {len(cleared_pads)} cleared, "
+                f"{len(updated_footprints)} footprints updated, "
+                f"{len(renamed_footprints)} renamed, "
+                f"{len(replaced_footprints)} replaced, {len(deleted_footprints)} deleted"
+            )
+            if kept_footprints:
+                warnings.append(
+                    f"{len(kept_footprints)} footprint(s) have no symbol but were kept: "
+                    + ", ".join(f"{k['reference']} ({k['reason']})" for k in kept_footprints)
+                )
             return {
                 "success": True,
+                "dryRun": dry_run,
                 "message": (
-                    f"PCB updated from schematic: {len(added_footprints)} footprints added, "
-                    f"{len(added_nets)} nets added, {assigned_pads} pads assigned"
+                    (
+                        f"Preview only, nothing saved. Would apply: {counts}"
+                        if dry_run
+                        else f"PCB updated from schematic: {counts} ({assigned_pads} pads assigned)"
+                    )
                     + (f" — WARNING: {skip_warning}" if skip_warning else "")
                 ),
                 "sheets_scanned": sheet_names if net_source == "built-in" else netlist.sheets,
                 "netSource": net_source,
+                "pads_changed_count": len(changed_pads),
+                "pads_changed": changed_pads,
                 "footprints_linked": linked_footprints,
                 "footprints_updated": updated_footprints,
                 "footprint_changes_pending": footprint_changes,
+                "footprints_renamed": renamed_footprints,
+                "footprints_replaced": replaced_footprints,
+                "footprints_deleted": deleted_footprints,
                 "pads_cleared": cleared_pads,
                 "nets_added": added_nets,
                 "nets_renamed": renamed_nets,
@@ -3688,7 +3905,14 @@ class SchematicHandlersMixin:
                 tmp_path,
                 schematic_path,
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
             if result.returncode != 0:
                 return None
             tree = sexpdata.loads(Path(tmp_path).read_text(encoding="utf-8"))
@@ -3790,7 +4014,14 @@ class SchematicHandlersMixin:
                 tmp_path,
                 schematic_path,
             ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
             if result.returncode != 0:
                 from utils.kicad_version import diagnose_sch_load_failure
 
@@ -4038,6 +4269,238 @@ class SchematicHandlersMixin:
                 updated.append(f"{ref}: " + ", ".join(changes))
         return updated, footprint_changes
 
+    def _replace_footprints(
+        self,
+        board: Any,
+        changes: List[Dict[str, str]],
+        schematic_path: str,
+    ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
+        """Swap each footprint whose library ID differs from its symbol's footprint.
+
+        KiCad's "Update PCB from Schematic" does this when "Replace footprints
+        with those specified by symbols" is ticked. The new footprint takes
+        the old one's reference, value, fields, symbol link, position,
+        rotation, side and lock. Its pads get their nets in the sync's pad
+        pass afterwards. Tracks that ended on the old pads are left as they
+        are, as in KiCad.
+
+        Returns (replaced, not_replaced) with the reason for each failure.
+        """
+        from utils.board_items import delete_board_item
+
+        library_manager = self._get_project_library_manager(Path(schematic_path).parent)
+        by_ref = {fp.GetReference(): fp for fp in board.GetFootprints()}
+        replaced: List[Dict[str, str]] = []
+        failed: List[Dict[str, str]] = []
+        for change in changes:
+            ref, want = change["reference"], change["schematic"]
+            old = by_ref.get(ref)
+            lib_name, fp_name = want.split(":", 1)
+            library_path = library_manager.libraries.get(lib_name)
+            if old is None or not library_path:
+                failed.append(
+                    dict(change, reason=f"library '{lib_name}' not in fp-lib-table")
+                    if old is not None
+                    else dict(change, reason="footprint not on the board")
+                )
+                continue
+            try:
+                proto = pcbnew.FootprintLoad(library_path, fp_name)
+            except Exception as exc:
+                failed.append(dict(change, reason=f"FootprintLoad failed: {exc}"))
+                continue
+            if proto is None:
+                failed.append(dict(change, reason=f"footprint '{fp_name}' not in '{lib_name}'"))
+                continue
+            new = clone_footprint(proto)
+            new.SetFPID(pcbnew.LIB_ID(lib_name, fp_name))
+            new.SetReference(old.GetReference())
+            new.SetValue(old.GetValue())
+            for field in old.GetFields():
+                name = field.GetName()
+                if name in ("Reference", "Value", "Footprint"):
+                    continue
+                try:
+                    new.SetField(name, field.GetText())
+                except Exception:  # binding differences across versions
+                    pass
+            new.SetPath(old.GetPath())
+            if hasattr(old, "GetSheetname") and hasattr(new, "SetSheetname"):
+                new.SetSheetname(old.GetSheetname())
+                new.SetSheetfile(old.GetSheetfile())
+            board.Add(new)
+            if old.IsFlipped():
+                new.Flip(new.GetPosition(), False)
+            new.SetPosition(old.GetPosition())
+            new.SetOrientation(old.GetOrientation())
+            new.SetLocked(old.IsLocked())
+            self._copy_field_layout(old, new)
+            for flag, getter, setter in (
+                ("exclude_from_bom", "IsExcludedFromBOM", "SetExcludedFromBOM"),
+                ("dnp", "IsDNP", "SetDNP"),
+            ):
+                if hasattr(old, getter) and hasattr(new, setter):
+                    getattr(new, setter)(getattr(old, getter)())
+            delete_board_item(board, old)
+            replaced.append(dict(change))
+        return replaced, failed
+
+    @staticmethod
+    def _copy_field_layout(old: Any, new: Any) -> None:
+        """Give new's fields old's placement: position, angle, size, layer, visibility.
+
+        A footprint fresh from the library has its fields at the library's
+        offsets, and fields set with SetField come out visible. Replacing 53
+        0402s on a real board without this put every reference back at the
+        default spot and every MPN on the silkscreen: 199 silk violations.
+        KiCad's "Update PCB from Schematic" keeps the board's text layout, so
+        this does too. Call it after the new footprint has old's position,
+        side and rotation, so absolute positions carry over unchanged.
+        """
+        for field in old.GetFields():
+            name = field.GetName()
+            if name == "Reference":
+                target = new.Reference()
+            elif name == "Value":
+                target = new.Value()
+            elif hasattr(new, "HasField"):  # KiCad 10
+                target = new.GetField(name) if new.HasField(name) else None
+            else:  # KiCad 9
+                target = new.GetFieldByName(name) if hasattr(new, "GetFieldByName") else None
+            if target is None:
+                continue
+            for getter, setter in (
+                ("GetPosition", "SetPosition"),
+                ("GetTextAngle", "SetTextAngle"),
+                ("GetTextSize", "SetTextSize"),
+                ("GetTextThickness", "SetTextThickness"),
+                ("GetLayer", "SetLayer"),
+                ("IsVisible", "SetVisible"),
+                ("IsMirrored", "SetMirrored"),
+                ("GetHorizJustify", "SetHorizJustify"),
+                ("GetVertJustify", "SetVertJustify"),
+                ("IsKeepUpright", "SetKeepUpright"),
+            ):
+                if hasattr(field, getter) and hasattr(target, setter):
+                    try:
+                        getattr(target, setter)(getattr(field, getter)())
+                    except Exception:  # binding differences across versions
+                        pass
+
+    @classmethod
+    def _rename_footprints_by_symbol_path(
+        cls, board: Any, components: List[Dict[str, Any]]
+    ) -> List[str]:
+        """Give each footprint the reference of the symbol it is linked to.
+
+        KiCad matches a footprint to its symbol by path (sheet UUIDs plus the
+        symbol UUID), not by reference, so re-annotating the schematic renames
+        the footprint on the next update. Matching by reference alone made a
+        re-annotated part look like a missing R299 and an unused R203, and
+        ``deleteUnusedFootprints`` then removed the placed part.
+
+        The full path is compared, so instances of a reused sheet (same symbol
+        UUID, different sheet UUIDs) each find their own footprint. Returns
+        ``["R203 -> R299", ...]``.
+        """
+        by_path = {c["path"]: c for c in components if c.get("path") and c.get("reference")}
+        renamed: List[str] = []
+        for fp in board.GetFootprints():
+            try:
+                path = fp.GetPath().AsString()
+            except Exception:
+                continue
+            comp = by_path.get(path) if isinstance(path, str) else None
+            if comp is None or fp.GetReference() == comp["reference"]:
+                continue
+            renamed.append(f"{fp.GetReference()} -> {comp['reference']}")
+            fp.SetReference(comp["reference"])
+        return sorted(renamed)
+
+    @classmethod
+    def _delete_footprints_without_symbols(
+        cls, board: Any, components: List[Dict[str, Any]]
+    ) -> Tuple[List[str], List[Dict[str, str]]]:
+        """Remove footprints whose reference has no symbol in the schematic.
+
+        KiCad's "Delete footprints with no symbols". Footprints marked
+        board-only (mounting holes, logos, fiducials) are kept, as KiCad
+        keeps them, and so are locked ones, which are reported instead.
+
+        Two symbol-link guards keep a footprint whose reference is not in
+        the netlist (the rename step normally renames such a part first):
+        - its full symbol path is a netlist component's path: it is that
+          symbol's part, whatever its reference says;
+        - its symbol UUID matches a netlist component that has no footprint
+          at its own full path on the board: a stale path for a symbol that
+          is otherwise unplaced.
+        The UUID alone is not enough: every instance of a reused sheet
+        shares it, so a deleted instance's footprints (Q301) would match the
+        live instance's symbols (Q201), which already have their footprints.
+        """
+        from utils.board_items import delete_board_item
+
+        refs = {c["reference"] for c in components if c.get("reference")}
+        by_path: Dict[str, str] = {}
+        by_uuid: Dict[str, List[Tuple[str, str]]] = {}
+        for c in components:
+            path = (c.get("path") or "").rstrip("/")
+            if path and c.get("reference"):
+                by_path[path] = c["reference"]
+                by_uuid.setdefault(path.rsplit("/", 1)[-1], []).append((path, c["reference"]))
+        claimed_paths = set()
+        for fp in board.GetFootprints():
+            try:
+                fp_path = fp.GetPath().AsString()
+            except Exception:
+                continue
+            if isinstance(fp_path, str) and fp_path:
+                claimed_paths.add(fp_path.rstrip("/"))
+        board_only = getattr(pcbnew, "FP_BOARD_ONLY", 0)
+        deleted: List[str] = []
+        kept: List[Dict[str, str]] = []
+        for fp in list(board.GetFootprints()):
+            ref = fp.GetReference()
+            if ref in refs:
+                continue
+            try:
+                fp_path = fp.GetPath().AsString()
+            except Exception:
+                fp_path = ""
+            fp_path = fp_path.rstrip("/") if isinstance(fp_path, str) else ""
+            if fp_path and fp_path in by_path:
+                kept.append(
+                    {
+                        "reference": ref,
+                        "reason": f"its symbol path is schematic symbol {by_path[fp_path]}'s; "
+                        "not deleted",
+                    }
+                )
+                continue
+            unplaced = [
+                (path, sym_ref)
+                for path, sym_ref in by_uuid.get(cls._board_symbol_uuid(fp), [])
+                if path not in claimed_paths
+            ]
+            if unplaced:
+                kept.append(
+                    {
+                        "reference": ref,
+                        "reason": "its symbol UUID matches schematic symbol "
+                        + ", ".join(f"{r} ({p})" for p, r in unplaced)
+                        + ", which has no footprint at that path; not deleted",
+                    }
+                )
+                continue
+            if board_only and fp.GetAttributes() & board_only:
+                continue
+            if fp.IsLocked():
+                kept.append({"reference": ref, "reason": "locked; not deleted"})
+                continue
+            delete_board_item(board, fp)
+            deleted.append(ref)
+        return sorted(deleted), kept
+
     def _add_missing_footprints_from_schematic(
         self, board: Any, schematic_path: str, components: Optional[List[Dict[str, str]]] = None
     ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
@@ -4227,7 +4690,14 @@ class SchematicHandlersMixin:
                     tmp_dir,
                     schematic_path,
                 ]
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
+                )
 
                 if result.returncode != 0:
                     return {
@@ -4312,18 +4782,29 @@ class SchematicHandlersMixin:
         try:
             from pathlib import Path
 
-            from commands.schematic_analysis import find_wires_crossing_symbols
+            from commands.schematic_analysis import (
+                find_pins_on_wire_interiors,
+                find_wires_crossing_symbols,
+            )
 
             schematic_path = params.get("schematicPath")
             if not schematic_path:
                 return {"success": False, "message": "schematicPath is required"}
 
             result = find_wires_crossing_symbols(Path(schematic_path))
+            # A pin drawn on the middle of a wire is the same kind of drawing mistake.
+            # It gets its own key so `collisions` and `count` keep their meaning (#522).
+            pins_on_wire = find_pins_on_wire_interiors(Path(schematic_path))
             return {
                 "success": True,
                 "collisions": result,
                 "count": len(result),
-                "message": f"Found {len(result)} wire(s) crossing symbols",
+                "pinsOnWireInterior": pins_on_wire,
+                "pinsOnWireInteriorCount": len(pins_on_wire),
+                "message": (
+                    f"Found {len(result)} wire(s) crossing symbols and "
+                    f"{len(pins_on_wire)} pin(s) on a wire's interior, not connected to it"
+                ),
             }
         except Exception as e:
             logger.error(f"Error checking wire collisions: {e}")

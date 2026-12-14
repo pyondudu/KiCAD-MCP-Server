@@ -99,6 +99,47 @@ def test_check_courtyard_overlaps_uses_each_courtyard_outline_with_real_pcbnew()
     assert [{o["a"], o["b"]} for o in hit["overlaps"]] == [{"A1", "R1"}]
 
 
+def test_suggest_placement_predicts_pads_and_courtyard_as_kicad_turns_them() -> None:
+    """#607: the optimizer's rotated pad and courtyard positions match KiCad's."""
+    import pcbnew
+    from commands.component import ComponentCommands
+
+    board = pcbnew.BOARD()
+    net = pcbnew.NETINFO_ITEM(board, "N1")
+    board.Add(net)
+    # Courtyard centred 1 mm right of the anchor, so its offset turns too.
+    fp = _courtyard_footprint(pcbnew, board, "R1", [(-0.5, -0.5, 2.5, 0.5)], (20, 20))
+    pad = pcbnew.PAD(fp)
+    pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+    pad.SetLayerSet(pad.SMDMask())
+    pad.SetSize(pcbnew.VECTOR2I(pcbnew.FromMM(0.8), pcbnew.FromMM(0.95)))
+    pad.SetNumber("2")
+    pad.SetNet(net)
+    fp.Add(pad)
+    pad.SetFPRelativePosition(pcbnew.VECTOR2I(pcbnew.FromMM(0.825), 0))
+
+    # Start from a turned part, so the local frame is derived at 90 degrees.
+    fp.SetOrientationDegrees(90)
+    fp.BuildCourtyardCaches()
+    commands = ComponentCommands(board=board)
+    node = commands._opt_make_node(fp, False)
+    ((_, lx, ly),) = node["pads"]
+
+    for angle in (0, 90, 180, 270):
+        commands._opt_apply_angle(node, angle)
+        fp.SetOrientationDegrees(angle)
+        fp.BuildCourtyardCaches()
+        anchor = fp.GetPosition()
+        pad_at = pad.GetPosition()
+        kicad_pad = (pcbnew.ToMM(pad_at.x - anchor.x), pcbnew.ToMM(pad_at.y - anchor.y))
+        assert commands._opt_rot(lx, ly, angle) == pytest.approx(kicad_pad, abs=1e-6), angle
+
+        x1, y1, x2, y2 = commands._footprint_courtyard_bbox(fp, None)
+        kicad_centre = ((x1 + x2) / 2 - 20, (y1 + y2) / 2 - 20)
+        assert (node["cox"], node["coy"]) == pytest.approx(kicad_centre, abs=1e-6), angle
+        assert (node["hw"], node["hh"]) == pytest.approx(((x2 - x1) / 2, (y2 - y1) / 2)), angle
+
+
 def _add_segment(board, layer, start_mm, end_mm, width_mm=0.25):
     import pcbnew
 
@@ -184,6 +225,152 @@ def test_export_pdf_writes_the_file_it_reports(tmp_path: Path) -> None:
     assert pdf.read_bytes().startswith(b"%PDF")
 
 
+def _two_track_project(tmp_path: Path):
+    """A project with HV_BUS and LV_SIG tracks 2 mm apart (1.75 mm copper gap)."""
+    import shutil
+
+    import pcbnew
+    from commands.project import ProjectCommands
+    from commands.routing import RoutingCommands
+
+    cli = shutil.which("kicad-cli")
+    if not cli:
+        pytest.skip("kicad-cli not on PATH")
+    if not hasattr(pcbnew.NET_SETTINGS, "SetNetclassPatternAssignment"):
+        pytest.skip(
+            "KiCad 8: SaveBoard rewrites the .kicad_pro from in-memory NET_SETTINGS, which Python "
+            "cannot reach on 8, so the membership the tool writes is dropped by the save; the tool "
+            "warns instead (KICAD8_MEMBERSHIP_WARNING)"
+        )
+    made = ProjectCommands().create_project({"name": "netclass_drc", "path": str(tmp_path)})
+    board_path = Path(made["project"]["boardPath"])
+    board = pcbnew.LoadBoard(str(board_path))
+    routing = RoutingCommands(board)
+    for name in ("HV_BUS", "LV_SIG"):
+        assert routing.add_net({"name": name})["success"]
+    for name, y in (("HV_BUS", 10), ("LV_SIG", 12)):
+        track = pcbnew.PCB_TRACK(board)
+        track.SetLayer(pcbnew.F_Cu)
+        track.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(0), pcbnew.FromMM(y)))
+        track.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(20), pcbnew.FromMM(y)))
+        track.SetWidth(pcbnew.FromMM(0.25))
+        track.SetNet(board.FindNet(name))
+        board.Add(track)
+    return board, board_path, cli
+
+
+def _drc_clearance_violations(cli: str, board, board_path: Path) -> list:
+    import json
+    import subprocess
+
+    import pcbnew
+
+    # On KiCad 9 this save also rewrites the .kicad_pro from the in-memory settings.
+    pcbnew.SaveBoard(str(board_path), board)
+    report = board_path.with_name("drc.json")
+    subprocess.run(
+        [cli, "pcb", "drc", "--format", "json", "-o", str(report), str(board_path)],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    return [v for v in json.loads(report.read_text())["violations"] if v["type"] == "clearance"]
+
+
+def test_create_netclass_assigns_nets_that_kicad_enforces(tmp_path: Path) -> None:
+    """create_netclass(nets=...) used to reply with the requested nets while writing none: the
+    in-memory call was SetClass, which KiCad 8+ renamed SetNetClass, and membership was never
+    written to the project. On KiCad 9 the next SaveBoard also erased the class itself from the
+    .kicad_pro. KiCad's own DRC is the judge: two tracks 1.75 mm apart pass at the default
+    clearance and fail once one of them is in a 5 mm class."""
+    import json
+
+    from commands.routing import RoutingCommands
+
+    board, board_path, cli = _two_track_project(tmp_path)
+    result = RoutingCommands(board).create_netclass(
+        {"name": "HV", "clearance": 5.0, "nets": ["HV_BUS", "NOT_ON_BOARD"]}
+    )
+    assert result["success"] is True, result
+    assert result["netsAssigned"] == ["HV_BUS"]
+    assert result["netsNotAssigned"] == ["NOT_ON_BOARD"]
+    assert result["netClass"]["nets"] == ["HV_BUS"]
+    assert "NOT_ON_BOARD" in result["warning"]
+    pro = json.loads(board_path.with_suffix(".kicad_pro").read_text())
+    assert pro["net_settings"]["netclass_assignments"]["HV_BUS"] == ["HV"]
+
+    clearance = _drc_clearance_violations(cli, board, board_path)
+    assert clearance, "KiCad did not apply the HV class: no clearance violation at 1.75 mm"
+    assert any("5.0000 mm" in v["description"] for v in clearance), clearance
+
+
+def test_assign_net_to_class_survives_a_board_save(tmp_path: Path) -> None:
+    """The same, for a class created first and a net assigned afterwards."""
+    from commands.design_rules import DesignRuleCommands
+    from commands.routing import RoutingCommands
+
+    board, board_path, cli = _two_track_project(tmp_path)
+    assert RoutingCommands(board).create_netclass({"name": "HV", "clearance": 5.0})["success"]
+    result = DesignRuleCommands(board).assign_net_to_class({"net": "HV_BUS", "netClass": "HV"})
+    assert result["success"] is True and result["persisted"] is True, result
+
+    clearance = _drc_clearance_violations(cli, board, board_path)
+    assert any("5.0000 mm" in v["description"] for v in clearance), clearance
+
+
+def test_assign_net_to_class_moves_a_net_between_classes(tmp_path: Path) -> None:
+    """SetNetclassPatternAssignment appends, so HV then LV used to leave the net in the
+    composite class HV,LV with HV's 5 mm clearance still winning. After the move, DRC
+    must judge the 1.75 mm gap by LV's 0.5 mm."""
+    from commands.design_rules import DesignRuleCommands
+    from commands.routing import RoutingCommands
+
+    board, board_path, cli = _two_track_project(tmp_path)
+    assert RoutingCommands(board).create_netclass({"name": "HV", "clearance": 5.0})["success"]
+    assert RoutingCommands(board).create_netclass({"name": "LV", "clearance": 0.5})["success"]
+    drc = DesignRuleCommands(board)
+    assert drc.assign_net_to_class({"net": "HV_BUS", "netClass": "HV"})["success"]
+    assert any(
+        "5.0000 mm" in v["description"] for v in _drc_clearance_violations(cli, board, board_path)
+    )
+
+    assert drc.assign_net_to_class({"net": "HV_BUS", "netClass": "LV"})["success"]
+    clearance = _drc_clearance_violations(cli, board, board_path)
+    assert not any("5.0000 mm" in v["description"] for v in clearance), clearance
+    settings = board.GetDesignSettings().m_NetSettings
+    if hasattr(settings, "GetEffectiveNetClass"):
+        assert settings.GetEffectiveNetClass("HV_BUS").GetName() == "LV"
+
+
+def test_directive_membership_does_not_become_a_pattern(tmp_path: Path) -> None:
+    """netclass_assignments come from schematic directives. The in-memory rebuild used to push
+    them in as patterns too, and KiCad 9's next SaveBoard writes memory back to
+    netclass_patterns, so a directive's membership became a permanent pattern that outlived the
+    directive (seen on 9.0.9). Only the tool's own net may come back as a pattern."""
+    import json
+
+    import pcbnew
+    from commands.design_rules import DesignRuleCommands
+    from commands.routing import RoutingCommands
+
+    board, board_path, _cli = _two_track_project(tmp_path)
+    assert RoutingCommands(board).create_netclass({"name": "HV", "clearance": 5.0})["success"]
+    pcbnew.SaveBoard(str(board_path), board)
+    pro = board_path.with_suffix(".kicad_pro")
+    data = json.loads(pro.read_text())
+    data["net_settings"]["netclass_assignments"] = {"LV_SIG": ["HV"]}  # as a sync writes it
+    pro.write_text(json.dumps(data, indent=2))
+
+    board = pcbnew.LoadBoard(str(board_path))
+    result = DesignRuleCommands(board).assign_net_to_class({"net": "HV_BUS", "netClass": "HV"})
+    assert result["success"] is True, result
+    pcbnew.SaveBoard(str(board_path), board)
+
+    patterns = json.loads(pro.read_text())["net_settings"].get("netclass_patterns") or []
+    assert {"netclass": "HV", "pattern": "HV_BUS"} in patterns
+    assert not [p for p in patterns if p.get("pattern") == "LV_SIG"], patterns
+
+
 def test_add_via_keeps_its_net_inside_another_nets_zone(tmp_path: Path) -> None:
     """A via placed on its own inside a zone of another net used to be written to the file on
     the zone's net: a non-free via takes its net from the copper it touches when the board is
@@ -266,3 +453,109 @@ def test_run_drc_reports_unconnected_pads_with_real_kicad_cli(tmp_path: Path) ->
         "TP1",
         "TP2",
     ]
+
+
+def _placed_footprint(pcbnew, board, ref, x_mm):
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetReference(ref)
+    board.Add(fp)
+    fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(x_mm), pcbnew.FromMM(10)))
+    return fp
+
+
+def test_group_components_survives_save_and_reload_with_real_pcbnew(tmp_path: Path) -> None:
+    """#407: group_components makes a real PCB group that KiCad writes and reads back."""
+    import pcbnew
+    from commands.component import ComponentCommands
+
+    board = pcbnew.BOARD()
+    for ref, x in (("R1", 10), ("R2", 20), ("R3", 30)):
+        _placed_footprint(pcbnew, board, ref, x)
+
+    commands = ComponentCommands(board=board)
+    result = commands.group_components({"references": ["R1", "R2"], "groupName": "Input filter"})
+    assert result["success"] is True, result
+    assert result["uuid"]
+
+    # A footprint that is already grouped is refused, naming its group.
+    refused = commands.group_components({"references": ["R2", "R3"], "groupName": "Other"})
+    assert refused["success"] is False, refused
+    assert "R2" in refused["message"] and "Input filter" in refused["message"]
+
+    path = tmp_path / "grouped.kicad_pcb"
+    pcbnew.SaveBoard(str(path), board)
+    saved = path.read_text(encoding="utf-8")
+    assert saved.count("(group ") == 1 and '"Input filter"' in saved
+
+    reloaded = pcbnew.LoadBoard(str(path))
+    parents = {fp.GetReference(): fp.GetParentGroup() for fp in reloaded.GetFootprints()}
+    assert parents["R1"] is not None and parents["R1"].GetName() == "Input filter"
+    assert parents["R2"] is not None and parents["R2"].GetName() == "Input filter"
+    assert parents["R3"] is None
+
+
+def test_group_components_names_an_unnamed_group_by_uuid_with_real_pcbnew() -> None:
+    """An already-grouped footprint whose group has no name is reported by the group's uuid."""
+    import pcbnew
+    from commands.component import ComponentCommands
+
+    board = pcbnew.BOARD()
+    fp = _placed_footprint(pcbnew, board, "R1", 10)
+    unnamed = pcbnew.PCB_GROUP(board)
+    board.Add(unnamed)
+    unnamed.AddItem(fp)
+
+    result = ComponentCommands(board=board).group_components(
+        {"references": ["R1"], "groupName": "G"}
+    )
+    assert result["success"] is False, result
+    assert "(in '')" not in result["message"]
+    assert unnamed.m_Uuid.AsString() in result["message"]
+
+
+def test_get_net_pads_lists_only_the_boards_layers_for_a_through_hole_pad() -> None:
+    """A PTH pad's layer set holds every copper layer KiCad supports; the
+    payload lists only those the board has, not In1.Cu..In30.Cu."""
+    import pcbnew
+    from commands.component import ComponentCommands
+
+    board = pcbnew.BOARD()
+    board.SetCopperLayerCount(4)
+    net = pcbnew.NETINFO_ITEM(board, "N1")
+    board.Add(net)
+
+    fp = _placed_footprint(pcbnew, board, "J1", 10)
+    pad = pcbnew.PAD(fp)
+    pad.SetNumber("1")
+    pad.SetAttribute(pcbnew.PAD_ATTRIB_PTH)
+    pad.SetLayerSet(pcbnew.PAD.PTHMask())
+    pad.SetDrillSize(pcbnew.VECTOR2I(pcbnew.FromMM(1.0), pcbnew.FromMM(1.0)))
+    fp.Add(pad)
+    pad.SetNet(net)
+
+    result = ComponentCommands(board=board).get_net_pads({"net": "N1"})
+    assert result["success"] is True, result
+    assert result["padCount"] == 1
+    copper = [name for name in result["pads"][0]["layers"] if name.endswith(".Cu")]
+    assert sorted(copper) == ["B.Cu", "F.Cu", "In1.Cu", "In2.Cu"], result["pads"][0]["layers"]
+
+
+def test_check_courtyard_overlaps_ignores_the_courtyard_line_width_with_real_pcbnew() -> None:
+    """BBox() grows a courtyard by its 0.05 mm line width, so two courtyards
+    0.05 mm apart looked like an overlap. KiCad's DRC does not report them."""
+    import pcbnew
+    from commands.component import ComponentCommands
+
+    board = pcbnew.BOARD()
+    _courtyard_footprint(pcbnew, board, "A1", [(0, 0, 2, 1)], (10, 10))
+    # 0.05 mm below A1's courtyard: no overlap.
+    _courtyard_footprint(pcbnew, board, "B1", [(0, 0, 2, 1)], (10, 11.05))
+    # 0.1 mm into A1's courtyard: an overlap.
+    _courtyard_footprint(pcbnew, board, "C1", [(0, 0, 2, 1)], (13, 10))
+    _courtyard_footprint(pcbnew, board, "D1", [(0, 0, 2, 1)], (14.9, 10))
+
+    result = ComponentCommands(board=board).check_courtyard_overlaps({"include_boundary": False})
+    assert result["success"] is True, result
+    pairs = [(o["a"], o["b"]) for o in result["overlaps"]]
+    assert pairs == [("C1", "D1")], result["overlaps"]
+    assert result["overlaps"][0]["overlap_x_mm"] == pytest.approx(0.1, abs=0.02)

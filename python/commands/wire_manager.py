@@ -16,6 +16,7 @@ from typing import Any, List, Optional, Tuple
 
 import sexpdata
 from sexpdata import Symbol
+from utils.file_io import read_text_preserve_newline, write_text_atomic
 from utils.sexpr_format import dumps as kicad_dumps
 from utils.sexpr_format import escape_sexpr_string, match_paren
 
@@ -42,6 +43,15 @@ _SYM_PIN = Symbol("pin")
 _SYM_SYMBOL = Symbol("symbol")
 _SYM_UNIT = Symbol("unit")
 _IU_PER_MM = 10000
+
+# batch_connect replace=True removes labels this close (per axis, mm) to a
+# cleared position. The planner's "cleared by this batch" check uses the same
+# value, so a label the write removes is never chosen as a wiring target.
+REPLACE_TOLERANCE_MM = 0.5
+
+
+def _iu(x: float, y: float) -> Tuple[int, int]:
+    return round(float(x) * _IU_PER_MM), round(float(y) * _IU_PER_MM)
 
 
 def _strictly_inside(p: Tuple[int, int], seg: Tuple[int, int, int, int]) -> bool:
@@ -73,8 +83,7 @@ def _find_insertion_point(content: str) -> int:
 
 def _text_insert(file_path: Path, sexp_text: str) -> bool:
     """Insert S-expression text into a .kicad_sch file preserving formatting."""
-    with open(file_path, "r", encoding="utf-8") as f:
-        content = f.read()
+    content, newline = read_text_preserve_newline(file_path)
 
     insert_at = _find_insertion_point(content)
     # _find_insertion_point returns a raw character offset; on files where
@@ -89,8 +98,7 @@ def _text_insert(file_path: Path, sexp_text: str) -> bool:
         insert_at = line_start
     content = content[:insert_at] + sexp_text + content[insert_at:]
 
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.write(content)
+    write_text_atomic(file_path, content, newline)
     return True
 
 
@@ -149,6 +157,36 @@ def _make_sheet_pin_text(
     )
 
 
+def _wire_points(item: Any) -> Optional[List[Tuple[float, float]]]:
+    """The stored ``(xy ...)`` points of a ``(wire ...)`` item, or None for anything else."""
+    if not (isinstance(item, list) and len(item) > 0 and item[0] == _SYM_WIRE):
+        return None
+    for part in item[1:]:
+        if isinstance(part, list) and len(part) > 0 and part[0] == _SYM_PTS:
+            points = [
+                (float(p[1]), float(p[2]))
+                for p in part[1:]
+                if isinstance(p, list) and len(p) >= 3 and p[0] == _SYM_XY
+            ]
+            return points if len(points) >= 2 else None
+    return None
+
+
+def _distance_to_segment(
+    point: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]
+) -> float:
+    """Shortest distance (mm) from ``point`` to the segment ``a``-``b``."""
+    px, py = point
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length_sq))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
 class WireManager:
     """Manage wires in KiCad schematics using S-expression manipulation"""
 
@@ -180,8 +218,7 @@ class WireManager:
         """
         try:
             # Read schematic
-            with open(schematic_path, "r", encoding="utf-8") as f:
-                sch_content = f.read()
+            sch_content, newline = read_text_preserve_newline(schematic_path)
 
             sch_data = sexpdata.loads(sch_content)
 
@@ -217,9 +254,7 @@ class WireManager:
             WireManager.sync_junctions(sch_data)
 
             # Write back
-            with open(schematic_path, "w", encoding="utf-8") as f:
-                output = kicad_dumps(sch_data)
-                f.write(output)
+            write_text_atomic(schematic_path, kicad_dumps(sch_data), newline)
 
             logger.info(f"Successfully added wire to {schematic_path.name}")
             return True
@@ -256,8 +291,7 @@ class WireManager:
                 return False
 
             # Read schematic
-            with open(schematic_path, "r", encoding="utf-8") as f:
-                sch_content = f.read()
+            sch_content, newline = read_text_preserve_newline(schematic_path)
 
             sch_data = sexpdata.loads(sch_content)
 
@@ -297,9 +331,7 @@ class WireManager:
             WireManager.sync_junctions(sch_data)
 
             # Write back
-            with open(schematic_path, "w", encoding="utf-8") as f:
-                output = kicad_dumps(sch_data)
-                f.write(output)
+            write_text_atomic(schematic_path, kicad_dumps(sch_data), newline)
 
             logger.info(f"Successfully added polyline wire to {schematic_path.name}")
             return True
@@ -309,6 +341,238 @@ class WireManager:
             import traceback
 
             logger.error(traceback.format_exc())
+            return False
+
+    @staticmethod
+    def _make_label_sexp(
+        text: str, position: List[float], label_type: str, orientation: int
+    ) -> list:
+        """The S-expression of one net label, as add_label writes it."""
+        # Orientation-aware justify: KiCAD flips horizontal alignment for 180°/270°
+        justify_h = Symbol("right") if orientation in (180, 270) else Symbol("left")
+        justify_expr = [Symbol("justify"), justify_h]
+        if label_type == "label":
+            justify_expr.append(Symbol("bottom"))
+        return [
+            Symbol(label_type),
+            text,
+            [Symbol("at"), position[0], position[1], orientation],
+            [
+                Symbol("effects"),
+                [Symbol("font"), [Symbol("size"), 1.27, 1.27]],
+                justify_expr,
+            ],
+            [Symbol("uuid"), str(uuid.uuid4())],
+        ]
+
+    @staticmethod
+    def _label_to_clear(item: Any, net: str, position: List[float], tolerance: float) -> bool:
+        """True for a label batch_connect replace=True removes at *position*.
+
+        That is any local label there, whatever its text (the pin is getting a
+        new net), and a global or hierarchical label there carrying *net*.
+        """
+        if not (isinstance(item, list) and len(item) > 1):
+            return False
+        if item[0] == _SYM_LABEL:
+            pass
+        elif item[0] in (_SYM_GLOBAL_LABEL, _SYM_HIERARCHICAL_LABEL) and item[1] == net:
+            pass
+        else:
+            return False
+        at = next(
+            (p for p in item[1:] if isinstance(p, list) and len(p) >= 3 and p[0] == _SYM_AT),
+            None,
+        )
+        if at is None:
+            return False
+        return (
+            abs(float(at[1]) - float(position[0])) < tolerance
+            and abs(float(at[2]) - float(position[1])) < tolerance
+        )
+
+    @staticmethod
+    def _wire_keys(sch_data: list) -> set:
+        """The unordered endpoint pairs of every two-point wire in *sch_data*."""
+        keys = set()
+        for item in sch_data:
+            if not (isinstance(item, list) and item and item[0] == _SYM_WIRE):
+                continue
+            pts = next(
+                (p for p in item[1:] if isinstance(p, list) and p and p[0] == _SYM_PTS), None
+            )
+            if pts is None:
+                continue
+            xy = [
+                (round(float(p[1]), 3), round(float(p[2]), 3))
+                for p in pts[1:]
+                if isinstance(p, list) and len(p) >= 3 and p[0] == _SYM_XY
+            ]
+            if len(xy) == 2:
+                keys.add(frozenset(xy))
+        return keys
+
+    @staticmethod
+    def pin_label_wires(sch_data: list, pins: List[List[float]]) -> List[dict]:
+        """Two-point wires that run from one of *pins* to a label.
+
+        batch_connect's stubLength draws exactly this: a wire out of the pin
+        with the net label at its far end. replace=True has to know about such
+        wires from an earlier run, whatever stub length that run used, or the
+        old label keeps the pin on its old net next to the new one.
+
+        Each result is a dict with "pin" and "far" ([x, y]), "local" (texts of
+        the local labels at the far end), "other" ((kind, text) of global and
+        hierarchical labels there), "far_is_pin" (another pin sits at the far
+        end, as in a "wired to existing label" wire) and "far_shared" (another
+        wire also ends at or passes through the far end). Wires whose far end
+        carries no label are not returned. Positions match exactly, in KiCad's
+        internal units, the way KiCad decides connectivity.
+        """
+        wanted = {_iu(p[0], p[1]): [float(p[0]), float(p[1])] for p in pins}
+        if not wanted:
+            return []
+        segs = []
+        for item in sch_data:
+            parsed = WireManager._parse_wire(item)
+            if parsed is not None:
+                segs.append((_iu(*parsed[0]), _iu(*parsed[1]), parsed[0], parsed[1]))
+        labels: dict = {}
+        for item in sch_data:
+            if not (
+                isinstance(item, list)
+                and len(item) > 1
+                and item[0] in (_SYM_LABEL, _SYM_GLOBAL_LABEL, _SYM_HIERARCHICAL_LABEL)
+            ):
+                continue
+            at = next(
+                (p for p in item[1:] if isinstance(p, list) and len(p) >= 3 and p[0] == _SYM_AT),
+                None,
+            )
+            if at is not None:
+                labels.setdefault(_iu(at[1], at[2]), []).append((str(item[0]), str(item[1])))
+        all_pins = {_iu(x, y) for x, y in WireManager._collect_pin_positions(sch_data)}
+
+        found = []
+        for i, (a, b, a_mm, b_mm) in enumerate(segs):
+            for here, far, far_mm in ((a, b, b_mm), (b, a, a_mm)):
+                if here not in wanted or far == here or far not in labels:
+                    continue
+                at_far = labels[far]
+                shared = any(
+                    j != i and (far in (c, d) or _strictly_inside(far, (*c, *d)))
+                    for j, (c, d, _, _) in enumerate(segs)
+                )
+                found.append(
+                    {
+                        "pin": wanted[here],
+                        "far": [float(far_mm[0]), float(far_mm[1])],
+                        "local": [t for k, t in at_far if k == "label"],
+                        "other": [(k, t) for k, t in at_far if k != "label"],
+                        "far_is_pin": far in all_pins,
+                        "far_shared": shared,
+                    }
+                )
+        return found
+
+    @staticmethod
+    def add_labels_and_wires(
+        schematic_path: Path,
+        labels: List[Tuple[str, List[float], str, int]],
+        wires: List[Tuple[List[float], List[float]]],
+        clear: Optional[List[Tuple[str, List[float]]]] = None,
+        tolerance: float = REPLACE_TOLERANCE_MM,
+        remove_wires: Optional[List[Tuple[List[float], List[float]]]] = None,
+    ) -> bool:
+        """Add several labels and wires in one read-modify-write of the file.
+
+        *labels* holds (text, position, label_type, orientation) tuples and
+        *wires* (start, end) pairs. The result is the same as calling add_label
+        and add_wire once per item, in that order, but the file is parsed and
+        written once instead of once per item. On a large sheet a parse plus a
+        write costs about a second, so a per-item batch of a dozen labels ran
+        past the bridge's 30 s timeout and the worker was restarted mid-batch,
+        leaving only some of the labels written.
+
+        *clear* holds (net, position) pairs, for batch_connect's replace=True:
+        before anything is added, every local label within *tolerance* of
+        *position*, and every global or hierarchical label of *net* there, is
+        removed. Removal and insertion are the same write, so if the write
+        fails the old labels are still in the file, rather than gone with
+        nothing new in their place.
+
+        *remove_wires* holds (start, end) pairs: every two-point wire with
+        exactly those endpoints (either direction) is removed in the same pass,
+        for replace=True's old stub wires (see pin_label_wires).
+
+        A wire whose two endpoints already belong to a wire in the file is not
+        added again, so re-running a stub batch does not stack a second wire
+        on the first.
+        """
+        clear = clear or []
+        drop = {frozenset((_iu(*s), _iu(*e))) for s, e in (remove_wires or [])}
+        if not labels and not wires and not clear and not drop:
+            return True
+        try:
+            with open(schematic_path, "r", encoding="utf-8") as f:
+                sch_data = sexpdata.loads(f.read())
+
+            if clear or drop:
+                kept = []
+                removed = dropped = 0
+                for item in sch_data:
+                    if any(WireManager._label_to_clear(item, n, p, tolerance) for n, p in clear):
+                        removed += 1
+                        continue
+                    if drop:
+                        parsed = WireManager._parse_wire(item)
+                        if parsed and frozenset((_iu(*parsed[0]), _iu(*parsed[1]))) in drop:
+                            dropped += 1
+                            continue
+                    kept.append(item)
+                sch_data[:] = kept
+                if removed or dropped:
+                    logger.info(f"Cleared {removed} label(s) and {dropped} wire(s) for replacement")
+
+            new_items = [
+                WireManager._make_label_sexp(text, position, label_type, orientation)
+                for text, position, label_type, orientation in labels
+            ]
+            present = WireManager._wire_keys(sch_data)
+            for start, end in wires:
+                key = frozenset(
+                    (
+                        (round(float(start[0]), 3), round(float(start[1]), 3)),
+                        (round(float(end[0]), 3), round(float(end[1]), 3)),
+                    )
+                )
+                if key in present:
+                    continue
+                present.add(key)
+                for pt in (start, end):
+                    WireManager._break_wires_at_point(sch_data, pt)
+                new_items.append(WireManager._make_wire_sexp(start, end, 0, "default"))
+            # After _break_wires_at_point, so the index accounts for any split segments.
+            insert_at = next(
+                (
+                    i
+                    for i, item in enumerate(sch_data)
+                    if isinstance(item, list) and item and item[0] == _SYM_SHEET_INSTANCES
+                ),
+                len(sch_data),
+            )
+            sch_data[insert_at:insert_at] = new_items
+            if wires or drop:
+                WireManager.sync_junctions(sch_data)
+
+            with open(schematic_path, "w", encoding="utf-8", newline="") as f:
+                f.write(kicad_dumps(sch_data))
+            logger.info(
+                f"Added {len(labels)} label(s) and {len(wires)} wire(s) to {schematic_path.name}"
+            )
+            return True
+        except Exception as e:
+            logger.error(f"Error adding labels and wires: {e}")
             return False
 
     @staticmethod
@@ -333,29 +597,10 @@ class WireManager:
             True if successful, False otherwise
         """
         try:
-            with open(schematic_path, "r", encoding="utf-8") as f:
-                sch_content = f.read()
+            sch_content, newline = read_text_preserve_newline(schematic_path)
 
             sch_data = sexpdata.loads(sch_content)
-
-            # Orientation-aware justify: KiCAD flips horizontal alignment for 180°/270°
-            justify_h = Symbol("right") if orientation in (180, 270) else Symbol("left")
-
-            justify_expr = [Symbol("justify"), justify_h]
-            if label_type == "label":
-                justify_expr.append(Symbol("bottom"))
-
-            label_sexp = [
-                Symbol(label_type),
-                text,
-                [Symbol("at"), position[0], position[1], orientation],
-                [
-                    Symbol("effects"),
-                    [Symbol("font"), [Symbol("size"), 1.27, 1.27]],
-                    justify_expr,
-                ],
-                [Symbol("uuid"), str(uuid.uuid4())],
-            ]
+            label_sexp = WireManager._make_label_sexp(text, position, label_type, orientation)
 
             sheet_instances_index = None
             for i, item in enumerate(sch_data):
@@ -369,8 +614,7 @@ class WireManager:
 
             sch_data.insert(sheet_instances_index, label_sexp)
 
-            with open(schematic_path, "w", encoding="utf-8") as f:
-                f.write(kicad_dumps(sch_data))
+            write_text_atomic(schematic_path, kicad_dumps(sch_data), newline)
 
             logger.info(f"Successfully added label '{text}' to {schematic_path.name}")
             return True
@@ -792,8 +1036,7 @@ class WireManager:
         """
         try:
             # Read schematic
-            with open(schematic_path, "r", encoding="utf-8") as f:
-                sch_content = f.read()
+            sch_content, newline = read_text_preserve_newline(schematic_path)
 
             sch_data = sexpdata.loads(sch_content)
 
@@ -823,9 +1066,7 @@ class WireManager:
             logger.info(f"Injected no-connect at {position}")
 
             # Write back
-            with open(schematic_path, "w", encoding="utf-8") as f:
-                output = kicad_dumps(sch_data)
-                f.write(output)
+            write_text_atomic(schematic_path, kicad_dumps(sch_data), newline)
 
             logger.info(f"Successfully added no-connect to {schematic_path.name}")
             return True
@@ -847,6 +1088,11 @@ class WireManager:
         """
         Delete a wire from the schematic matching given start/end coordinates.
 
+        One call removes one ``(wire)`` segment: both of its stored end points must lie
+        within ``tolerance`` of ``start_point`` and ``end_point`` (in either order). A run
+        that KiCad split into several segments, at a junction or a T, is not matched as a
+        whole; ``wires_touching`` lists the segments at each point so a caller can say why.
+
         Args:
             schematic_path: Path to .kicad_sch file
             start_point: [x, y] coordinates for wire start
@@ -857,8 +1103,7 @@ class WireManager:
             True if a wire was found and removed, False otherwise
         """
         try:
-            with open(schematic_path, "r", encoding="utf-8") as f:
-                sch_content = f.read()
+            sch_content, newline = read_text_preserve_newline(schematic_path)
 
             sch_data = sexpdata.loads(sch_content)
 
@@ -866,29 +1111,11 @@ class WireManager:
             ex, ey = end_point
 
             for i, item in enumerate(sch_data):
-                if not (isinstance(item, list) and len(item) > 0 and item[0] == _SYM_WIRE):
+                points = _wire_points(item)
+                if points is None:
                     continue
 
-                # Extract pts from the wire s-expression
-                pts_list = None
-                for part in item[1:]:
-                    if isinstance(part, list) and len(part) > 0 and part[0] == _SYM_PTS:
-                        pts_list = part
-                        break
-
-                if pts_list is None:
-                    continue
-
-                xy_points = [
-                    p
-                    for p in pts_list[1:]
-                    if isinstance(p, list) and len(p) >= 3 and p[0] == _SYM_XY
-                ]
-                if len(xy_points) < 2:
-                    continue
-
-                x1, y1 = float(xy_points[0][1]), float(xy_points[0][2])
-                x2, y2 = float(xy_points[-1][1]), float(xy_points[-1][2])
+                (x1, y1), (x2, y2) = points[0], points[-1]
 
                 match_fwd = (
                     abs(x1 - sx) < tolerance
@@ -906,8 +1133,7 @@ class WireManager:
                 if match_fwd or match_rev:
                     del sch_data[i]
                     WireManager.sync_junctions(sch_data)
-                    with open(schematic_path, "w", encoding="utf-8") as f:
-                        f.write(kicad_dumps(sch_data))
+                    write_text_atomic(schematic_path, kicad_dumps(sch_data), newline)
                     logger.info(f"Deleted wire from {start_point} to {end_point}")
                     return True
 
@@ -920,6 +1146,46 @@ class WireManager:
 
             logger.error(traceback.format_exc())
             return False
+
+    @staticmethod
+    def wires_touching(
+        schematic_path: Path, point: List[float], tolerance: float = 0.5
+    ) -> List[dict]:
+        """Wire segments that end at, or pass through, ``point`` (within ``tolerance`` mm).
+
+        Each entry gives the segment's stored ``start`` and ``end`` (as written in the
+        file) and ``at``: "start" or "end" when that stored end point is the one near
+        ``point``, "middle" when the segment passes through it. Used to explain a
+        ``delete_wire`` miss (#521): the usual cause is a run split into several
+        segments, or a point that is not where the wire is stored.
+        """
+        content, _newline = read_text_preserve_newline(schematic_path)
+        target = (float(point[0]), float(point[1]))
+        found: List[dict] = []
+        for item in sexpdata.loads(content):
+            points = _wire_points(item)
+            if points is None:
+                continue
+            start, end = points[0], points[-1]
+            # Same per-axis test as delete_wire, so "at" agrees with what a delete matches.
+            if max(abs(start[0] - target[0]), abs(start[1] - target[1])) < tolerance:
+                at = "start"
+            elif max(abs(end[0] - target[0]), abs(end[1] - target[1])) < tolerance:
+                at = "end"
+            elif any(
+                _distance_to_segment(target, a, b) < tolerance for a, b in zip(points, points[1:])
+            ):
+                at = "middle"
+            else:
+                continue
+            found.append(
+                {
+                    "start": {"x": start[0], "y": start[1]},
+                    "end": {"x": end[0], "y": end[1]},
+                    "at": at,
+                }
+            )
+        return found
 
     @staticmethod
     def delete_label(
@@ -941,8 +1207,7 @@ class WireManager:
             True if a label was found and removed, False otherwise
         """
         try:
-            with open(schematic_path, "r", encoding="utf-8") as f:
-                sch_content = f.read()
+            sch_content, newline = read_text_preserve_newline(schematic_path)
 
             sch_data = sexpdata.loads(sch_content)
 
@@ -1003,8 +1268,7 @@ class WireManager:
                         continue
 
                 del sch_data[i]
-                with open(schematic_path, "w", encoding="utf-8") as f:
-                    f.write(kicad_dumps(sch_data))
+                write_text_atomic(schematic_path, kicad_dumps(sch_data), newline)
                 logger.info(f"Deleted label '{net_name}'")
                 return True
 

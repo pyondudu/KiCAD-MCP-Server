@@ -10,6 +10,8 @@ Each tool includes:
 - outputSchema: Optional JSON Schema for return values (structured content)
 """
 
+import json
+from pathlib import Path
 from typing import Any, Dict
 
 from utils.duplicate_strategies import DEFAULT_DUPLICATE_STRATEGIES, DUPLICATE_STRATEGIES
@@ -39,6 +41,14 @@ PROJECT_TOOLS = [
                 "template": {
                     "type": "string",
                     "description": "Optional path to template board file to copy settings from",
+                },
+                "paper": {
+                    "type": "string",
+                    "description": "Schematic paper size (default A4): A5, A4, A3, A2, A1, A0, A, B, C, D, E, USLetter, USLegal, USLedger",
+                },
+                "portrait": {
+                    "type": "boolean",
+                    "description": "Portrait schematic sheet (default: landscape)",
                 },
             },
             "required": ["projectName"],
@@ -1929,6 +1939,36 @@ ROUTING_TOOLS = [
         },
     },
     {
+        "name": "add_copper_keepout",
+        "title": "Add Copper Keepout",
+        "description": "Creates a live rule area that prevents copper zone fill while allowing tracks, vias, pads and footprints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "boardPath": {"type": "string", "minLength": 1},
+                "name": {"type": "string", "minLength": 1},
+                "layers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                },
+                "points": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "number"},
+                            "y": {"type": "number"},
+                        },
+                        "required": ["x", "y"],
+                    },
+                    "minItems": 3,
+                },
+            },
+            "required": ["boardPath", "name", "layers", "points"],
+        },
+    },
+    {
         "name": "add_copper_pour",
         "title": "Add Copper Pour",
         "description": "Creates a copper pour/zone (typically for ground or power planes).",
@@ -2079,7 +2119,18 @@ LIBRARY_TOOLS = [
                     "type": "string",
                     "description": "Library name (e.g., Resistor_SMD, Connector_PinHeader)",
                     "minLength": 1,
-                }
+                },
+                "filter": {
+                    "type": "string",
+                    "description": (
+                        "Keep names containing this text (case-insensitive, * as a wildcard)"
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of footprints to return",
+                    "minimum": 1,
+                },
             },
             "required": ["library"],
         },
@@ -2595,8 +2646,36 @@ SCHEMATIC_TOOLS = [
                     "description": "Path for the new schematic file (.kicad_sch)",
                 },
                 "title": {"type": "string", "description": "Schematic title"},
+                "paper": {
+                    "type": "string",
+                    "description": "Schematic paper size (default A4): A5, A4, A3, A2, A1, A0, A, B, C, D, E, USLetter, USLegal, USLedger",
+                },
+                "portrait": {
+                    "type": "boolean",
+                    "description": "Portrait schematic sheet (default: landscape)",
+                },
             },
             "required": ["filename"],
+        },
+    },
+    {
+        "name": "set_schematic_paper",
+        "title": "Set Schematic Paper Size",
+        "description": "Sets a schematic sheet's paper size and orientation (KiCad Page Settings). New schematics start on A4. Changes no connectivity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schematicPath": {"type": "string", "description": "Path to the .kicad_sch file"},
+                "paper": {
+                    "type": "string",
+                    "description": "Paper size, any case: A5, A4, A3, A2, A1, A0, A, B, C, D, E, USLetter, USLegal, USLedger",
+                },
+                "portrait": {
+                    "type": "boolean",
+                    "description": "Portrait orientation (default: landscape)",
+                },
+            },
+            "required": ["schematicPath", "paper"],
         },
     },
     {
@@ -2623,7 +2702,14 @@ SCHEMATIC_TOOLS = [
             "properties": {
                 "reference": {
                     "type": "string",
-                    "description": "Reference designator (e.g., R1, C2, U3)",
+                    "description": (
+                        "Reference designator (e.g., R1, C2, U3). Required except for "
+                        "power symbols: for power symbols (power:GND, …) omit it or "
+                        'pass "#PWR?" to use the next free #PWRnn in the project '
+                        "(power:PWR_FLAG gets the next free #FLGnn); a non-power "
+                        "symbol without a reference is an error. The reply's "
+                        "component_reference names the number chosen."
+                    ),
                 },
                 "symbol": {
                     "type": "string",
@@ -2636,7 +2722,7 @@ SCHEMATIC_TOOLS = [
                 "x": {"type": "number", "description": "X coordinate on schematic"},
                 "y": {"type": "number", "description": "Y coordinate on schematic"},
             },
-            "required": ["reference", "symbol", "x", "y"],
+            "required": ["symbol", "x", "y"],
         },
     },
     {
@@ -2933,6 +3019,31 @@ SCHEMATIC_TOOLS = [
                     "type": "string",
                     "description": "Path to .kicad_pcb file. If omitted, uses currently loaded board.",
                 },
+                "dryRun": {
+                    "type": "boolean",
+                    "description": (
+                        "Report every change (pad nets, values, fields, footprints added) "
+                        "without saving. The sync overwrites board values and fields with the "
+                        "schematic's, so preview first on a board edited after its last sync."
+                    ),
+                },
+                "replaceFootprints": {
+                    "type": "boolean",
+                    "description": (
+                        "Swap footprints whose library ID differs from the symbol's footprint, keeping "
+                        "position, rotation, side and symbol link."
+                    ),
+                },
+                "deleteUnusedFootprints": {
+                    "type": "boolean",
+                    "description": (
+                        "Delete footprints with no symbol in the schematic; board-only and "
+                        "locked footprints are kept, and a footprint whose symbol UUID matches "
+                        "a schematic symbol is renamed to it (re-annotation), never deleted. "
+                        "Refused, like replaceFootprints, while the board is open in KiCad "
+                        "(session pinned to IPC) unless dryRun."
+                    ),
+                },
             },
         },
     },
@@ -3118,6 +3229,25 @@ SCHEMATIC_TOOLS = [
         },
     },
     {
+        "name": "check_schematic_legibility",
+        "title": "Check Schematic Legibility",
+        "description": "Checks whether a person can read a schematic sheet: what ERC and a netlist cannot see. Boxes every symbol body, visible reference/value, label and free text and reports text over text (a symbol's own fields included), text over another symbol's body, a symbol's own field across a drawn line of its body (inside an IC's rectangle or beside a capacitor's plates is fine), body over body, a wire through a text (a label's own wire only touches its edge), items on the title block or outside the frame, and upside-down text. Each problem comes with its box in sheet mm; look at it with get_schematic_view_region.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schematicPath": {
+                    "type": "string",
+                    "description": "Path to the .kicad_sch sheet to check (one sheet; check each sub-sheet separately)",
+                },
+                "maxProblems": {
+                    "type": "integer",
+                    "description": "Most problems to list (default 200); counts always cover all",
+                },
+            },
+            "required": ["schematicPath"],
+        },
+    },
+    {
         "name": "get_elements_in_region",
         "title": "Get Elements in Region",
         "description": "Lists all symbols, wires, and labels within a rectangular region of the schematic. Useful for understanding what is in a specific area before modifying it.",
@@ -3151,7 +3281,15 @@ SCHEMATIC_TOOLS = [
     {
         "name": "find_wires_crossing_symbols",
         "title": "Find Wires Crossing Symbols",
-        "description": "Find all wires that cross over component symbol bodies. Wires passing over symbols are unacceptable in schematics — they indicate routing mistakes where a wire was drawn across a component instead of around it.",
+        "description": (
+            "Find all wires that cross over component symbol bodies. Wires passing over symbols are "
+            "unacceptable in schematics — they indicate routing mistakes where a wire was drawn across "
+            "a component instead of around it. "
+            "Also lists, under pinsOnWireInterior (with pinsOnWireInteriorCount), every symbol pin, "
+            "power pins included, that lies on the middle of a wire without being connected to it: "
+            "KiCad joins a pin to a wire only where the wire ends or where a junction sits on the pin, "
+            "so a label there does not connect it to the wire. collisions and count are unchanged."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3159,6 +3297,120 @@ SCHEMATIC_TOOLS = [
                     "type": "string",
                     "description": "Path to the .kicad_sch schematic file",
                 }
+            },
+            "required": ["schematicPath"],
+        },
+    },
+    {
+        "name": "list_schematic_rectangles",
+        "title": "List Schematic Rectangles",
+        "description": (
+            "List the rectangles drawn on a schematic sheet: uuid, start and end corners "
+            "in mm, stroke and fill, plus radius and locked when KiCad wrote them. "
+            "Rectangles inside symbol bodies are not included."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schematicPath": {
+                    "type": "string",
+                    "description": "Path to the .kicad_sch schematic file",
+                }
+            },
+            "required": ["schematicPath"],
+        },
+    },
+    {
+        "name": "set_schematic_rectangle",
+        "title": "Create, Edit or Delete a Schematic Rectangle",
+        "description": (
+            "Without uuid, create a rectangle from start and end and return its uuid. "
+            "With uuid, change only the fields given. With uuid and delete: true, remove it. "
+            "An unknown uuid is an error. A corner radius is never written (KiCad 9 "
+            "cannot load one); an existing radius is kept."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schematicPath": {
+                    "type": "string",
+                    "description": "Path to the .kicad_sch schematic file",
+                },
+                "uuid": {
+                    "type": "string",
+                    "description": "Rectangle to change or delete; leave out to create one",
+                },
+                "start": {
+                    "description": 'First corner in mm, as [x, y] or {"x": .., "y": ..}',
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"x": {"type": "number"}, "y": {"type": "number"}},
+                            "required": ["x", "y"],
+                        },
+                    ],
+                },
+                "end": {
+                    "description": 'Opposite corner in mm, as [x, y] or {"x": .., "y": ..}',
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 2,
+                            "maxItems": 2,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"x": {"type": "number"}, "y": {"type": "number"}},
+                            "required": ["x", "y"],
+                        },
+                    ],
+                },
+                "stroke": {
+                    "type": "object",
+                    "description": "Outline style; a partial stroke keeps the rest",
+                    "properties": {
+                        "width": {"type": "number", "minimum": 0},
+                        "type": {
+                            "type": "string",
+                            "enum": ["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"],
+                        },
+                        "color": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "description": "[r, g, b, a]: r, g, b from 0 to 255, a from 0 to 1",
+                        },
+                    },
+                },
+                "fill": {
+                    "type": "object",
+                    "description": "Fill style; type color needs color",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "enum": ["none", "outline", "background", "color"],
+                        },
+                        "color": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "description": "[r, g, b, a]: r, g, b from 0 to 255, a from 0 to 1",
+                        },
+                    },
+                },
+                "delete": {
+                    "type": "boolean",
+                    "description": "With uuid: remove the rectangle",
+                },
             },
             "required": ["schematicPath"],
         },
@@ -4111,6 +4363,21 @@ GUI_DRIVER_TOOLS = [
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "uninstall_gui_driver",
+        "title": "Uninstall the GUI-driver helper",
+        "description": (
+            "Remove the deployed in-KiCad GUI-driver helper plugin from the user's "
+            "KiCad plugin tree (the mirror of install_gui_driver). Deletes the "
+            "3rdparty/plugins/com_github_rossvonfange_kicad-gui-driver directory "
+            "install_gui_driver deployed for every KiCad version found; other "
+            "plugins, and a copy installed through KiCad's plugin manager, are left "
+            "alone. A helper already loaded in a running KiCad keeps "
+            "running until KiCad restarts (or Tools > External Plugins > Refresh "
+            "Plugins). The per-session token file is left in place."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 # Read-only geometry for a PDN or EMC review. One entry per tool so a
@@ -4186,6 +4453,11 @@ ANALYSIS_TOOLS = [
     },
 ]
 
+# The worker's Python-direct tools/list must expose the same arguments as the MCP server.
+VARIANT_TOOLS = json.loads(
+    Path(__file__).with_name("variant_tools.json").read_text(encoding="utf-8")
+)
+
 TOOL_SCHEMAS: Dict[str, Any] = {}
 
 # Combine all tool categories
@@ -4203,6 +4475,7 @@ for tool in (
     + DIGIKEY_TOOLS
     + GUI_DRIVER_TOOLS
     + ANALYSIS_TOOLS
+    + VARIANT_TOOLS
 ):
     TOOL_SCHEMAS[tool["name"]] = tool
 

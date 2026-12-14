@@ -41,6 +41,7 @@ export const toolCategories: ToolCategory[] = [
       "update_graphic",
       "import_svg_logo",
       "add_zone",
+      "add_copper_keepout",
       "get_board_extents",
       "get_board_2d_view",
       "set_board_origin",
@@ -73,7 +74,6 @@ export const toolCategories: ToolCategory[] = [
       "check_courtyard_overlaps",
       "suggest_placement",
       "move_footprint_text",
-      "add_component_annotation",
       "group_components",
       "replace_component",
       "hierarchical_place",
@@ -172,6 +172,9 @@ export const toolCategories: ToolCategory[] = [
       "get_net_at_point",
       "get_schematic_view_region",
       "run_erc",
+      "list_schematic_rectangles",
+      "set_schematic_rectangle",
+      "set_schematic_paper",
     ],
   },
   {
@@ -248,6 +251,7 @@ export const toolCategories: ToolCategory[] = [
       "lint_schematic_cosmetic",
       "lint_offgrid",
       "snap_to_grid",
+      "check_schematic_legibility",
       "find_overlapping_elements",
       "find_wires_crossing_symbols",
       "list_floating_labels",
@@ -295,6 +299,18 @@ export const toolCategories: ToolCategory[] = [
     name: "autoroute",
     description: "Freerouting autorouter: automatic PCB routing via Specctra DSN/SES",
     tools: ["autoroute", "export_dsn", "import_ses", "check_freerouting"],
+  },
+  {
+    name: "variants",
+    description:
+      "Assembly variants: register build options, manage DNP and field overrides, and export a variant BOM",
+    tools: [
+      "list_variants",
+      "create_variant",
+      "get_component_variant",
+      "set_component_variant",
+      "export_variant_bom",
+    ],
   },
   {
     name: "validation",
@@ -353,9 +369,10 @@ export const toolCategories: ToolCategory[] = [
   {
     name: "gui-driver",
     description:
-      "GUI-driver: drive KiCad's live GUI (menus, toolbars, dialogs, plugins) over a token-gated localhost helper. Opt-in — deploy with install_gui_driver and enable via KICAD_GUI_DRIVER_ENABLE. Destructive items are advisory-flagged, not gated.",
+      "GUI-driver: drive KiCad's live GUI (menus, toolbars, dialogs, plugins) over a token-gated localhost helper. Opt-in — deploy with install_gui_driver (remove with uninstall_gui_driver) and enable via KICAD_GUI_DRIVER_ENABLE. Destructive items are advisory-flagged, not gated.",
     tools: [
       "install_gui_driver",
+      "uninstall_gui_driver",
       "kicad_gui_tree",
       "kicad_gui_click",
       "kicad_run_action_plugin",

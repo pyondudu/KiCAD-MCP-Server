@@ -13,8 +13,13 @@ export function registerSchematicTools(server: McpServer, callKicadScript: Funct
     {
       name: z.string().describe("Schematic name"),
       path: z.string().optional().describe("Optional path"),
+      paper: z
+        .string()
+        .optional()
+        .describe("Paper size (default A4): A5-A0, A-E, USLetter, USLegal, USLedger"),
+      portrait: z.boolean().optional().describe("Portrait orientation (default: landscape)"),
     },
-    async (args: { name: string; path?: string }) => {
+    async (args: { name: string; path?: string; paper?: string; portrait?: boolean }) => {
       const result = await callKicadScript("create_schematic", args);
       return {
         content: [
@@ -36,7 +41,15 @@ export function registerSchematicTools(server: McpServer, callKicadScript: Funct
       symbol: z
         .string()
         .describe("Symbol library:name reference (e.g., Device:R, EDA-MCP:ESP32-C3)"),
-      reference: z.string().describe("Component reference (e.g., R1, U1)"),
+      reference: z
+        .string()
+        .optional()
+        .describe(
+          "Component reference (e.g., R1, U1). Required except for power symbols: " +
+            'for power:GND, … omit it or pass "#PWR?" to use the next free #PWRnn ' +
+            "in the project (power:PWR_FLAG gets the next free #FLGnn). A non-power " +
+            "symbol placed without a reference is an error.",
+        ),
       value: z.string().optional().describe("Component value"),
       footprint: z
         .string()
@@ -71,7 +84,7 @@ export function registerSchematicTools(server: McpServer, callKicadScript: Funct
     async (args: {
       schematicPath: string;
       symbol: string;
-      reference: string;
+      reference?: string;
       value?: string;
       footprint?: string;
       position?: { x: number; y: number };
@@ -103,11 +116,15 @@ export function registerSchematicTools(server: McpServer, callKicadScript: Funct
 
       const result = await callKicadScript("add_schematic_component", transformed);
       if (result.success) {
+        // For a power symbol the backend may have picked the reference
+        // (next free #PWRnn); report the one actually placed, not the
+        // "#PWR?" the caller passed.
+        const placed = result.component_reference ?? args.reference;
         return {
           content: [
             {
               type: "text",
-              text: `Successfully added ${args.reference} (${args.symbol}) to schematic`,
+              text: `Successfully added ${placed} (${args.symbol}) to schematic`,
             },
           ],
         };
@@ -119,6 +136,7 @@ export function registerSchematicTools(server: McpServer, callKicadScript: Funct
               text: `Failed to add component: ${result.message || JSON.stringify(result)}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -190,6 +208,7 @@ To remove a footprint from a PCB, use delete_component instead.`,
             text: `Failed to remove component: ${result.message || "Unknown error"}`,
           },
         ],
+        isError: true,
       };
     },
   );
@@ -357,6 +376,7 @@ use edit_component instead.`,
             text: `Failed to edit component: ${result.message || "Unknown error"}`,
           },
         ],
+        isError: true,
       };
     },
   );
@@ -448,6 +468,7 @@ with the \`properties\` parameter instead.`,
             text: `Failed to set property '${args.name}' on ${args.reference}: ${result.message || "Unknown error"}`,
           },
         ],
+        isError: true,
       };
     },
   );
@@ -497,6 +518,7 @@ edit_schematic_component and set its value to an empty string.`,
             text: `Failed to remove property '${args.name}' from ${args.reference}: ${result.message || "Unknown error"}`,
           },
         ],
+        isError: true,
       };
     },
   );
@@ -540,6 +562,7 @@ edit_schematic_component and set its value to an empty string.`,
             text: `Failed to get component: ${result.message || "Unknown error"}`,
           },
         ],
+        isError: true,
       };
     },
   );
@@ -584,6 +607,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to add wire: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -692,6 +716,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to add net label: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -739,6 +764,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to add no-connect: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -780,6 +806,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to connect to net: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -815,6 +842,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to get net connections: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -878,6 +906,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to get wire connections: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -917,6 +946,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Pin locations for ${args.reference}:\n${fmt(result.pins).join("\n")}`,
             },
           ],
+          isError: true,
         };
       }
       return {
@@ -1364,7 +1394,9 @@ edit_schematic_component and set its value to an empty string.`,
   // Delete wire from schematic
   server.tool(
     "delete_schematic_wire",
-    "Remove a wire from the schematic by start and end coordinates.",
+    "Remove one wire segment from the schematic by its start and end coordinates. Both stored end points must lie within 0.5 mm of start and end (in either order). " +
+      "A run that KiCad split into several segments at a junction or a T is deleted one segment at a time. " +
+      "On a miss, the reply lists the wire segments at each point with their stored coordinates.",
     {
       schematicPath: z.string().describe("Path to the .kicad_sch file"),
       start: z.object({ x: z.number(), y: z.number() }).describe("Wire start position"),
@@ -1693,6 +1725,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to generate netlist: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -1705,8 +1738,38 @@ edit_schematic_component and set its value to an empty string.`,
     {
       schematicPath: z.string().describe("Absolute path to the .kicad_sch schematic file"),
       boardPath: z.string().describe("Absolute path to the .kicad_pcb board file"),
+      dryRun: z
+        .boolean()
+        .optional()
+        .describe(
+          "Report every change (pad nets, values, fields, footprints added) without saving. " +
+            "The sync overwrites board values and fields with the schematic's, so preview first " +
+            "on a board that was edited after its last sync.",
+        ),
+      replaceFootprints: z
+        .boolean()
+        .optional()
+        .describe(
+          "Swap footprints whose library ID differs from the symbol's footprint, keeping position, " +
+            "rotation, side and symbol link (KiCad F8: 'Replace footprints with those specified by symbols').",
+        ),
+      deleteUnusedFootprints: z
+        .boolean()
+        .optional()
+        .describe(
+          "Delete footprints with no symbol in the schematic; board-only and locked footprints are kept, " +
+            "and a footprint whose symbol UUID matches a schematic symbol is renamed to it (re-annotation), " +
+            "never deleted (KiCad F8: 'Delete footprints with no symbols'). Refused, like replaceFootprints, " +
+            "while the board is open in KiCad (session pinned to IPC) unless dryRun.",
+        ),
     },
-    async (args: { schematicPath: string; boardPath: string }) => {
+    async (args: {
+      schematicPath: string;
+      boardPath: string;
+      dryRun?: boolean;
+      replaceFootprints?: boolean;
+      deleteUnusedFootprints?: boolean;
+    }) => {
       const result = await callKicadScript("sync_schematic_to_board", args);
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -1828,6 +1891,37 @@ edit_schematic_component and set its value to an empty string.`,
     },
   );
 
+  // Legibility: what a reader trips over
+  server.tool(
+    "check_schematic_legibility",
+    "Checks whether a person can read a schematic sheet: what ERC and a netlist cannot see. Boxes every symbol body, visible reference/value, label and free text and reports text over text (a symbol's own fields included), text over another symbol's body, a symbol's own field across a drawn line of its body (inside an IC's rectangle or beside a capacitor's plates is fine), body over body, a wire through a text (a label's own wire only touches its edge), items on the title block or outside the frame, and a field stored upside down. Each problem comes with its box in sheet mm; look at it with get_schematic_view_region.",
+    {
+      schematicPath: z.string().describe("Path to the .kicad_sch sheet to check (one sheet)"),
+      maxProblems: z
+        .number()
+        .optional()
+        .describe("Most problems to list (default 200); counts always cover all"),
+    },
+    async (args: { schematicPath: string; maxProblems?: number }) => {
+      const result = await callKicadScript("check_schematic_legibility", args);
+      if (result.success) {
+        const counts = Object.entries(result.counts || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(", ");
+        const lines = [`${result.total} legibility problem(s)${counts ? ` (${counts})` : ""}`];
+        (result.problems || []).forEach((p: any) => {
+          const b = p.box;
+          lines.push(`  ${p.kind.padEnd(19)} ${p.items}  @(${b.x0},${b.y0})-(${b.x1},${b.y1})`);
+        });
+        return { content: [{ type: "text", text: lines.join("\n") }] };
+      }
+      return {
+        content: [{ type: "text", text: `Failed: ${result.message || "Unknown error"}` }],
+        isError: true,
+      };
+    },
+  );
+
   // Find overlapping elements
   server.tool(
     "find_overlapping_elements",
@@ -1932,7 +2026,10 @@ edit_schematic_component and set its value to an empty string.`,
   // Find wires crossing symbols
   server.tool(
     "find_wires_crossing_symbols",
-    "Find all wires that cross over component symbol bodies. Wires passing over symbols are unacceptable in schematics — they indicate routing mistakes where a wire was drawn across a component instead of around it.",
+    "Find all wires that cross over component symbol bodies. Wires passing over symbols are unacceptable in schematics — they indicate routing mistakes where a wire was drawn across a component instead of around it. " +
+      "Also lists, under pinsOnWireInterior (with pinsOnWireInteriorCount), every symbol pin, power pins included, that lies on the middle of a wire without being connected to it: " +
+      "KiCad joins a pin to a wire only where the wire ends or where a junction sits on the pin, so a label there does not connect it to the wire. " +
+      "collisions and count are unchanged.",
     {
       schematicPath: z.string().describe("Path to the .kicad_sch schematic file"),
     },
@@ -1947,6 +2044,14 @@ edit_schematic_component and set its value to an empty string.`,
           );
         });
         if (collisions.length > 30) lines.push(`  ... and ${collisions.length - 30} more`);
+        const pinsOnWire: any[] = result.pinsOnWireInterior || [];
+        lines.push(`Found ${pinsOnWire.length} pin(s) on a wire's interior, not connected to it:`);
+        pinsOnWire.slice(0, 30).forEach((p: any, i: number) => {
+          lines.push(
+            `  ${i + 1}. ${p.component.reference} pin ${p.pin} at (${p.pinPosition.x},${p.pinPosition.y}) lies on wire (${p.wire.start.x},${p.wire.start.y})→(${p.wire.end.x},${p.wire.end.y})`,
+          );
+        });
+        if (pinsOnWire.length > 30) lines.push(`  ... and ${pinsOnWire.length - 30} more`);
         return { content: [{ type: "text", text: lines.join("\n") }] };
       }
       return {
@@ -2136,6 +2241,7 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to get net at point: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
     },
@@ -2187,6 +2293,7 @@ edit_schematic_component and set its value to an empty string.`,
             text: `Failed to add hierarchical label: ${result.message || "Unknown error"}`,
           },
         ],
+        isError: true,
       };
     },
   );
@@ -2243,6 +2350,37 @@ edit_schematic_component and set its value to an empty string.`,
     },
   );
 
+  // Set the sheet's paper size
+  server.tool(
+    "set_schematic_paper",
+    "Set a schematic sheet's paper size and orientation (Page Settings in KiCad). " +
+      "New schematics start on A4; use A3 or larger when the parts do not fit. " +
+      "Changes no connectivity.",
+    {
+      schematicPath: z.string().describe("Path to the .kicad_sch file"),
+      paper: z
+        .string()
+        .describe(
+          "Paper size, any case: A5, A4, A3, A2, A1, A0, A, B, C, D, E, USLetter, USLegal, USLedger",
+        ),
+      portrait: z.boolean().optional().describe("Portrait orientation (default: landscape)"),
+    },
+    async (args: { schematicPath: string; paper: string; portrait?: boolean }) => {
+      const result = await callKicadScript("set_schematic_paper", args);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: result.success
+              ? result.message
+              : `Failed to set paper size: ${result.message || "Unknown error"}`,
+          },
+        ],
+        ...(result.success ? {} : { isError: true }),
+      };
+    },
+  );
+
   // Add free-form text annotation to schematic
   server.tool(
     "add_schematic_text",
@@ -2293,8 +2431,146 @@ edit_schematic_component and set its value to an empty string.`,
               text: `Failed to add text annotation: ${result.message || "Unknown error"}`,
             },
           ],
+          isError: true,
         };
       }
+    },
+  );
+
+  // Schematic rectangles (graphic boxes drawn on the sheet, #525)
+  const point = z.union([
+    z.array(z.number()).length(2),
+    z.object({ x: z.number(), y: z.number() }),
+  ]);
+  const rgba = z
+    .array(z.number())
+    .length(4)
+    .describe("[r, g, b, a]: r, g, b from 0 to 255 and a (opacity) from 0 to 1");
+
+  server.tool(
+    "list_schematic_rectangles",
+    "List the rectangles drawn on a schematic sheet (graphic boxes, such as a titled box " +
+      "around a group of parts). Returns each one's uuid, start and end corners in mm, " +
+      "stroke and fill, plus the corner radius and locked flag when KiCad wrote them. " +
+      "Rectangles inside symbol bodies are not included. Use the uuid with " +
+      "set_schematic_rectangle to move, resize, restyle or delete one.",
+    {
+      schematicPath: z.string().describe("Path to the .kicad_sch file"),
+    },
+    async (args: { schematicPath: string }) => {
+      const result = await callKicadScript("list_schematic_rectangles", args);
+      if (result.success) {
+        const rects = result.rectangles || [];
+        if (rects.length === 0) {
+          return {
+            content: [{ type: "text" as const, text: "No rectangles found on this sheet." }],
+          };
+        }
+        const lines = rects.map(
+          (r: any) =>
+            `  ${r.uuid}: (${r.start.x}, ${r.start.y}) to (${r.end.x}, ${r.end.y})` +
+            ` stroke=${r.stroke.type}/${r.stroke.width}mm fill=${r.fill.type}` +
+            (r.radius ? ` radius=${r.radius}` : "") +
+            (r.locked ? " locked" : ""),
+        );
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Rectangles (${rects.length}):\n${lines.join("\n")}\n\n${JSON.stringify(rects, null, 2)}`,
+            },
+          ],
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Failed to list rectangles: ${result.message || "Unknown error"}`,
+          },
+        ],
+        isError: true,
+      };
+    },
+  );
+
+  server.tool(
+    "set_schematic_rectangle",
+    "Create, change or delete a rectangle drawn on a schematic sheet. " +
+      "Without uuid it creates one from start and end (corners in mm) and returns its uuid. " +
+      "With uuid it changes only the fields given (start, end, stroke, fill); a stroke or fill " +
+      "given in part keeps the rest. With uuid and delete: true it removes the rectangle. " +
+      "An unknown uuid is an error that lists the rectangles on the sheet " +
+      "(see list_schematic_rectangles). A corner radius is not written, because KiCad 9 " +
+      "cannot load one; an existing radius is kept when a rectangle is edited.",
+    {
+      schematicPath: z.string().describe("Path to the .kicad_sch file"),
+      uuid: z
+        .string()
+        .optional()
+        .describe("Rectangle to change or delete; leave out to create a new one"),
+      start: point.optional().describe("First corner in mm, as [x, y] or {x, y}"),
+      end: point.optional().describe("Opposite corner in mm, as [x, y] or {x, y}"),
+      stroke: z
+        .object({
+          width: z
+            .number()
+            .min(0)
+            .optional()
+            .describe("Line width in mm; 0 (default) is KiCad's default width"),
+          type: z
+            .enum(["default", "solid", "dash", "dot", "dash_dot", "dash_dot_dot"])
+            .optional()
+            .describe("Line style (default: default)"),
+          color: rgba.optional(),
+        })
+        .optional()
+        .describe("Outline style"),
+      fill: z
+        .object({
+          type: z
+            .enum(["none", "outline", "background", "color"])
+            .optional()
+            .describe("none (default), outline, background, or color (needs fill.color)"),
+          color: rgba.optional(),
+        })
+        .optional()
+        .describe("Fill style"),
+      delete: z
+        .boolean()
+        .optional()
+        .describe("With uuid: remove the rectangle (no other fields allowed)"),
+    },
+    async (args: {
+      schematicPath: string;
+      uuid?: string;
+      start?: number[] | { x: number; y: number };
+      end?: number[] | { x: number; y: number };
+      stroke?: { width?: number; type?: string; color?: number[] };
+      fill?: { type?: string; color?: number[] };
+      delete?: boolean;
+    }) => {
+      const result = await callKicadScript("set_schematic_rectangle", args);
+      if (result.success) {
+        const detail = result.rectangle ? `\n${JSON.stringify(result.rectangle, null, 2)}` : "";
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `${result.message || "Rectangle updated"} (uuid ${result.uuid})${detail}`,
+            },
+          ],
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Failed to set rectangle: ${result.message || "Unknown error"}`,
+          },
+        ],
+        isError: true,
+      };
     },
   );
 
@@ -2348,6 +2624,7 @@ edit_schematic_component and set its value to an empty string.`,
             text: `Failed to add sheet pin: ${result.message || "Unknown error"}`,
           },
         ],
+        isError: true,
       };
     },
   );

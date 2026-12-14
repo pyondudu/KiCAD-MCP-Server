@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from utils.subprocess_flags import windows_no_console_flags
+
 logger = logging.getLogger("kicad_interface")
 
 SExpr = Union[str, List["SExpr"]]
@@ -189,7 +191,14 @@ def export_netlist(kicad_cli: str, schematic_path: str, timeout: int = 60) -> Op
             schematic_path,
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning(f"kicad-cli netlist export could not run: {exc}")
             return None

@@ -34,6 +34,7 @@ import { registerUITools } from "./tools/ui.js";
 import { registerFreeroutingTools } from "./tools/freerouting.js";
 import { registerEagleTools } from "./tools/eagle.js";
 import { registerPcbImportTools } from "./tools/pcb-import.js";
+import { registerVariantTools } from "./tools/variants.js";
 import { registerValidationTools } from "./tools/validation.js";
 import { registerRouterTools } from "./tools/router.js";
 import {
@@ -56,6 +57,7 @@ import { registerComponentPrompts } from "./prompts/component.js";
 import { registerRoutingPrompts } from "./prompts/routing.js";
 import { registerDesignPrompts } from "./prompts/design.js";
 import { registerFootprintPrompts } from "./prompts/footprint.js";
+import { flagBackendFailuresAsErrors } from "./tools/failure-as-error.js";
 
 function getWindowsKiCadPythonCandidates(): string[] {
   const roots = [
@@ -157,10 +159,16 @@ function findPythonExecutable(scriptPath: string): string {
     const kicadPythonVersions = ["3.9", "3.10", "3.11", "3.12", "3.13"];
 
     // Standard KiCAD installation paths
+    // Same list, same order as _macos_bundle_candidates() in
+    // python/utils/kicad_roots.py, so the interpreter picked here and the
+    // libraries/kicad-cli picked there come from the same install.
     const kicadAppPaths = [
       "/Applications/KiCad/KiCad.app",
-      "/Applications/KiCAD/KiCad.app", // Alternative capitalization
+      "/Applications/KiCad.app", // App dragged straight into /Applications (#543)
       `${process.env.HOME}/Applications/KiCad/KiCad.app`, // User Applications folder
+      `${process.env.HOME}/Applications/KiCad.app`,
+      "/Applications/KiCAD/KiCad.app", // Alternative capitalization
+      `${process.env.HOME}/Applications/KiCad/KiCAD.app`,
     ];
 
     // Check all KiCAD app locations with all Python versions
@@ -205,7 +213,7 @@ function findPythonExecutable(scriptPath: string): string {
 
     // Resolve system python3 to full path using 'which'
     try {
-      const result = execSync("which python3", { encoding: "utf-8" }).trim();
+      const result = execSync("which python3", { encoding: "utf-8", windowsHide: true }).trim();
       if (result && existsSync(result)) {
         logger.info(`Resolved system Python via which: ${result}`);
         return result;
@@ -318,7 +326,7 @@ export class KiCADMcpServer {
     // Initialize the MCP server
     this.server = new McpServer({
       name: "kicad-mcp-server",
-      version: "2.9.0",
+      version: "2.10.0",
       description: "MCP server for KiCAD PCB design operations",
     });
     // Create the ready promise (resolved when Python sends {"type":"ready"})
@@ -347,6 +355,8 @@ export class KiCADMcpServer {
           `(write, readonly, manufacturing); using readonly`,
       );
     }
+    // A backend reply of {success: false} is an MCP error (failure-as-error.ts).
+    flagBackendFailuresAsErrors(this.server);
     this.toolboxes = new ToolboxManager(
       this.server,
       parseToolboxSetting(process.env[TOOLBOXES_ENV]),
@@ -387,6 +397,7 @@ export class KiCADMcpServer {
     registerFreeroutingTools(this.server, this.callKicadScript.bind(this));
     registerEagleTools(this.server, this.callKicadScript.bind(this));
     registerPcbImportTools(this.server, this.callKicadScript.bind(this));
+    registerVariantTools(this.server, this.callKicadScript.bind(this));
     registerValidationTools(this.server, this.callKicadScript.bind(this));
     // Register all resources
     registerProjectResources(this.server, this.callKicadScript.bind(this));
@@ -446,6 +457,7 @@ export class KiCADMcpServer {
             {
               timeout: 3000,
               env: { ...process.env },
+              windowsHide: true,
             },
             (error: any, stdout: string, stderr: string) => {
               if (error) {
@@ -501,6 +513,7 @@ export class KiCADMcpServer {
             {
               timeout: 5000,
               env: { ...process.env },
+              windowsHide: true,
             },
             (error: any, stdout: string, stderr: string) => {
               if (error) {
@@ -678,6 +691,7 @@ export class KiCADMcpServer {
     const worker = spawn(this.pythonExecutable, [this.kicadScriptPath], {
       stdio: ["pipe", "pipe", "pipe"],
       env: this.pythonEnv,
+      windowsHide: true,
     });
     this.pythonProcess = worker;
 

@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from utils.project_netclasses import apply_net_classes_to_board, load_project_net_classes
 from utils.project_settings_guard import preserve_project_settings
+from utils.subprocess_flags import windows_no_console_flags
 
 logger = logging.getLogger("kicad_interface")
 
@@ -100,6 +101,28 @@ def _find_java(required: int = DEFAULT_REQUIRED_JAVA) -> Optional[str]:
         if _java_version_ok(candidate, required):
             return candidate
     return found[0] if found else None
+
+
+def on_disk_name(path: str) -> str:
+    """``path`` with its file name in the letter case the existing file has on disk.
+
+    On a case-insensitive file system ``Board.kicad_pcb`` and ``board.kicad_pcb`` name one file.
+    A save through the other spelling makes KiCad rename the board and its ``.kicad_pro`` to it
+    (Windows 11, KiCad 10.0.1). Returns ``path`` unchanged when no such file exists, when the
+    name already matches, or when the directory cannot be listed.
+    """
+    p = Path(path)
+    try:
+        if not p.exists():
+            return path
+        if p.name in os.listdir(p.parent):
+            return path
+        for entry in os.listdir(p.parent):
+            if entry.lower() == p.name.lower() and os.path.samefile(p.parent / entry, p):
+                return str(p.parent / entry)
+    except OSError:
+        pass
+    return path
 
 
 def _api_ok(result: Any) -> bool:
@@ -182,14 +205,6 @@ def net_selector(route_nets: Iterable[str], exclude_nets: Iterable[str]):
         return not any(fnmatch.fnmatchcase(name, p) for p in exclude)
 
     return keep
-
-
-def _same_file(a: str, b: str) -> bool:
-    """True when two paths name the same file (resolving links and relative parts)."""
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return os.path.realpath(a) == os.path.realpath(b)
 
 
 def filter_dsn_nets(dsn_text: str, keep) -> Tuple[str, List[str]]:
@@ -438,6 +453,84 @@ def _restore_lock_states(locked: Iterable[Tuple[Any, bool]]) -> int:
     return n
 
 
+# KiCad names the via padstacks it exports by size: "Via[0-5]_800:400_um" is an 800 um via with a
+# 400 um drill. ImportSpecctraSES keeps the padstack's drill, except when it equals the Default
+# netclass's via drill: makeVIA (specctra_import.cpp) compares the drill against aViaDrillDefault,
+# the Default class's, and stores a match as undefined, which then resolves through the via's net's
+# own class. So a 500:300 via on a board whose Default drill is 300 um, on a net whose class asks
+# for 800:400, comes back as 0.5 mm with a 0.4 mm drill, a 0.05 mm annular ring (KiCad 10.0.8).
+# Only that case changes anything; _restore_via_drills puts back the drill the padstack's name
+# gives. If KiCad starts comparing against the net's own class, the restore becomes a no-op.
+_VIA_PADSTACK_RE = re.compile(
+    r'\(padstack\s+"?(Via\[[^\]]*\]_(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)_um)"?'
+)
+
+
+def _ses_via_drills(ses_text: str) -> Dict[int, Optional[int]]:
+    """Diameter -> drill (both nm) from the via padstack names in an SES (or DSN).
+
+    A diameter that two padstacks give different drills maps to None (ambiguous: left alone).
+    """
+    out: Dict[int, Optional[int]] = {}
+    for _name, dia, drill in _VIA_PADSTACK_RE.findall(ses_text or ""):
+        d_nm, h_nm = int(round(float(dia) * 1000)), int(round(float(drill) * 1000))
+        if d_nm in out and out[d_nm] != h_nm:
+            out[d_nm] = None
+        else:
+            out[d_nm] = h_nm
+    return out
+
+
+def _via_ids(board) -> Optional[set]:
+    """UUIDs of the board's vias (taken before an import, to tell imported vias from kept ones).
+
+    None when they cannot be read: the drill restore is then skipped rather than risk touching
+    a via the import kept.
+    """
+    try:
+        return {t.m_Uuid.AsString() for t in board.GetTracks() if t.GetClass() == "PCB_VIA"}
+    except Exception as e:  # a stub or an unexpected binding: never fail the import over it
+        logger.warning(f"Via drill restore skipped: cannot read via ids ({e})")
+        return None
+
+
+def _via_diameter(via, pcbnew_mod) -> int:
+    try:
+        return int(via.GetWidth(pcbnew_mod.F_Cu))  # KiCad 9+: per-layer padstack
+    except TypeError:
+        return int(via.GetWidth())
+
+
+def _restore_via_drills(
+    board, ses_text: str, before_ids: Optional[set], pcbnew_mod
+) -> Dict[str, Any]:
+    """Give every via the import created the drill its padstack's name gives.
+
+    Only vias that were not on the board before the import are touched (kept/locked copper keeps
+    its own drill), and only when the padstack name is KiCad's ``Via[..]_<dia>:<drill>_um`` and
+    unambiguous for that diameter. Returns a small report for the reply.
+    """
+    drills = _ses_via_drills(ses_text)
+    restored: Dict[str, int] = {}
+    if before_ids is None or not drills:
+        return {"count": 0, "changes": restored}
+    try:
+        for t in board.GetTracks():
+            if t.GetClass() != "PCB_VIA" or t.m_Uuid.AsString() in before_ids:
+                continue
+            dia = _via_diameter(t, pcbnew_mod)
+            want = drills.get(dia)
+            have = int(t.GetDrillValue())
+            if want and want != have and want < dia:
+                t.SetDrill(want)
+                key = f"{dia / 1e6:g}/{have / 1e6:g} -> {dia / 1e6:g}/{want / 1e6:g} mm"
+                restored[key] = restored.get(key, 0) + 1
+    except Exception as e:  # never fail an import that succeeded
+        logger.warning(f"Via drill restore stopped: {e}")
+        return {"count": sum(restored.values()), "changes": restored, "error": str(e)}
+    return {"count": sum(restored.values()), "changes": restored}
+
+
 _TRACKS_CLEARED_NOTE = (
     "An SES import that fails after parsing has usually already removed the "
     "board's unlocked tracks, so the board in memory may have lost them; nothing "
@@ -596,6 +689,8 @@ def _docker_available() -> bool:
             [docker, "info"],
             capture_output=True,
             timeout=10,
+            stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         return proc.returncode == 0
     except Exception:
@@ -610,6 +705,8 @@ def _java_version_ok(java_exe: str, required: int = DEFAULT_REQUIRED_JAVA) -> bo
             capture_output=True,
             text=True,
             timeout=10,
+            stdin=subprocess.DEVNULL,
+            creationflags=windows_no_console_flags(),
         )
         output = proc.stderr or proc.stdout
         # Parse version like: openjdk version "17.0.18"
@@ -623,6 +720,260 @@ def _java_version_ok(java_exe: str, required: int = DEFAULT_REQUIRED_JAVA) -> bo
     return False
 
 
+# Freerouting reads a KiCad custom-rules file (.kicad_dru) and project file (.kicad_pro, for the
+# minimum track width) given in -de since master after 2.5.0 (freerouting #1121, #1130). 2.2.0 to
+# 2.5.0 log "Unknown file type in -de argument: <file>" and route on; 2.0.x and 2.1.0 read only
+# the argument after -de and skip the rest without a word.
+_KICAD_RULE_EXTENSIONS = (".kicad_dru", ".kicad_pro")
+_KICAD_RULES_APPLIED_RE = re.compile(r"Using the KiCad (?:design rules of|project) '([^']+)'")
+_KICAD_RULES_IGNORED_RE = re.compile(
+    r"Unknown file type in -de argument: (\S+?\.kicad_(?:dru|pro))\b"
+)
+_KICAD_RULES_WARNING_RE = re.compile(r"KiCad design rules: (.+)")
+_KICAD_RULES_WARNINGS_SHOWN = 20
+
+
+def _stage_kicad_rule_files(board_path: str, staging_dir: str, board_stem: str) -> List[str]:
+    """Copy the board's ``.kicad_dru`` and ``.kicad_pro`` beside the staged DSN.
+
+    The DSN is written to a fresh temp directory (#249), so Freerouting's own lookup of a
+    ``<board>.kicad_dru`` next to the DSN finds nothing; the copies are also what a Docker
+    run can see under /work. Returns the staged paths (only for files that exist).
+    """
+    staged: List[str] = []
+    stem = os.path.splitext(board_path)[0]
+    for ext in _KICAD_RULE_EXTENSIONS:
+        src = stem + ext
+        if os.path.isfile(src):
+            dest = os.path.join(staging_dir, board_stem + ext)
+            shutil.copy2(src, dest)
+            staged.append(dest)
+    return staged
+
+
+def _kicad_rules_report(output: str, files: List[str]) -> Dict[str, Any]:
+    """What Freerouting did with the KiCad rule files, read from its log.
+
+    ``applied``: files it reported using. ``ignored``: files it logged as unknown (2.2.0 to
+    2.5.0). ``unconfirmed``: files it said nothing about (2.0.x and 2.1.0 skip them silently):
+    with no "Using the KiCad ..." line the router did not use them. ``warnings``: the rule
+    translations it reported as inexact (creepage applied as its clearance, a condition it
+    cannot evaluate applied wherever it may match, a constraint type it does not translate), at
+    most 20.
+    """
+    names = [os.path.basename(f) for f in files]
+    out = output or ""
+    applied = {os.path.basename(m) for m in _KICAD_RULES_APPLIED_RE.findall(out)}
+    ignored = {os.path.basename(m) for m in _KICAD_RULES_IGNORED_RE.findall(out)}
+    warnings = list(dict.fromkeys(w.strip() for w in _KICAD_RULES_WARNING_RE.findall(out)))
+    report: Dict[str, Any] = {
+        "files": names,
+        "applied": [n for n in names if n in applied],
+        "ignored": [n for n in names if n in ignored],
+        "unconfirmed": [n for n in names if n not in applied and n not in ignored],
+        "warningCount": len(warnings),
+        "warnings": warnings[:_KICAD_RULES_WARNINGS_SHOWN],
+    }
+    if report["ignored"] or report["unconfirmed"]:
+        report["note"] = (
+            "This Freerouting did not report reading the KiCad rule files (support is on its "
+            "master after 2.5.0; 2.2.0 to 2.5.0 log them as unknown, 2.0.x and 2.1.0 skip them "
+            "silently). It routed with the DSN's net-class clearances only: custom rules in the "
+            ".kicad_dru (isolation, per-area clearances) were not applied. Check the result "
+            "with KiCad's DRC."
+        )
+    return report
+
+
+def _rules_log_line(output: str, files: List[str]) -> Optional[str]:
+    """The first log line that names one of the KiCad rule files (by name, or any ``.kicad_dru`` /
+    ``.kicad_pro``), so a failed attempt's reply shows what the hint asks the caller to look for.
+    Freerouting logs to stdout; a failed attempt otherwise keeps only the start of stderr."""
+    names = [os.path.basename(f) for f in files] + [".kicad_dru", ".kicad_pro"]
+    for line in (output or "").splitlines():
+        if any(n in line for n in names):
+            return line.strip()[:300]
+    return None
+
+
+def _kicad_rules_hint(files: List[str]) -> str:
+    """The hint added to a failed run when KiCad rule files were passed: a master jar stops
+    when a ``.kicad_dru`` given to it cannot be read, rather than route a board that would fail
+    the KiCad DRC, and with best-of-N every attempt fails the same way."""
+    return (
+        "The board's KiCad rule files were passed to Freerouting "
+        f"({', '.join(os.path.basename(f) for f in files)}). If the log blames one of them, "
+        "fix it, or set kicadRules: false to route with the net-class clearances only."
+    )
+
+
+def _hms(seconds: int) -> str:
+    """Seconds as HH:MM:SS, the form Freerouting's time settings take."""
+    seconds = int(seconds)
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
+# Wall-clock time Freerouting needs after its own time budget ends: up to its
+# GRACE_PERIOD of 30 s for the router to stop (RoutingJobSchedulerActionThread,
+# 2.4.1 and later), writing the session file, plus the JVM start and DSN load
+# before the budget begins to count (measured 11-13 s past the budget).
+_JOB_TIMEOUT_MARGIN_MIN = 60
+_JOB_TIMEOUT_MARGIN_MAX = 120
+# Freerouting logs this when a stage ended because the job's time was up.
+_TIME_BUDGET_MARKER = "completed with timeout"
+# Freerouting does not refuse a router setting it cannot apply: it logs one of
+# these and keeps routing (master 842ad835, 2.5.0 CliSettings.applyRouterSetting):
+#   WARN   Unknown settings property: router.bogus_setting
+#   WARN   Failed to apply CLI router setting: router.bogus_setting: No field found ...
+_REJECTED_SETTING_RE = re.compile(
+    r"(?:Unknown settings property|Failed to apply CLI router setting): router\.([A-Za-z0-9_.]+)"
+)
+
+
+def _rejected_router_settings(output: str, router_args: Optional[List[str]]) -> List[str]:
+    """The routerSettings keys Freerouting reported it could not apply, in the order passed.
+
+    Only keys this call passed are reported (``--router.<key>=...`` in ``router_args``), so a
+    warning about one of autoroute's own options cannot show up as the caller's mistake.
+    """
+    passed = []
+    for arg in router_args or []:
+        key = arg.split("=", 1)[0][len("--router.") :]
+        if key and key not in passed:
+            passed.append(key)
+    named = set(_REJECTED_SETTING_RE.findall(output or ""))
+    return [k for k in passed if k in named]
+
+
+def _router_time_budget(timeout: Any, requested: Any) -> Optional[int]:
+    """The time, in seconds, Freerouting is given to route (``--router.job_timeout``).
+
+    ``timeout`` is how long the caller waits for the process. When that wait
+    ends, the process is killed and nothing it routed is kept, because
+    Freerouting writes the session file only at the end. So the router is told
+    to stop earlier by itself: by default at ``timeout`` minus a margin of a
+    tenth of it (at least 60 s, at most 120 s). No default budget is passed
+    when it would be shorter than the margin itself (a ``timeout`` under
+    120 s): it would cut off runs that finish within the wait, and be too
+    short to give a useful partial result.
+
+    ``requested`` is the caller's ``jobTimeout``: a number of seconds to use
+    instead (capped below ``timeout`` by the same margin), or 0 to pass no
+    time budget at all. Returns None when no budget is to be passed.
+    """
+    try:
+        wait = float(timeout)
+    except (TypeError, ValueError):
+        return None
+    if requested is not None:
+        try:
+            asked = float(requested)
+        except (TypeError, ValueError):
+            asked = -1.0
+        if asked == 0:
+            return None
+    else:
+        asked = -1.0
+    margin = min(_JOB_TIMEOUT_MARGIN_MAX, max(_JOB_TIMEOUT_MARGIN_MIN, wait * 0.1))
+    ceiling = wait - margin
+    if asked > 0:
+        budget = min(asked, ceiling)
+    elif ceiling >= margin:
+        budget = ceiling
+    else:
+        return None
+    return int(budget) if budget >= 1 else None
+
+
+# A Freerouting setting key: lower-case words joined by dots, as in its docs/settings.md
+# ("autorouter.priority_net_classes"). Nothing else, so a key cannot smuggle in another option.
+# Used with fullmatch: "$" would also accept a key ending in a newline.
+_ROUTER_SETTING_KEY = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*")
+# Settings autoroute sets itself; a caller's value would silently fight it.
+_ROUTER_SETTINGS_OWNED = {
+    "job_timeout": "jobTimeout",
+    "max_passes": "maxPasses",
+    "autorouter.max_passes": "maxPasses",
+}
+# The thread count, in each spelling Freerouting master reads (docs/settings.md: the global
+# ceiling, and the autorouter and optimizer stages). With attempts > 1 autoroute forces -mt 1:
+# the attempts are compared, and the multi-threaded optimiser is the one known to leave
+# clearance violations, so a caller's value must not undo it.
+_ROUTER_THREAD_SETTINGS = ("max_threads", "autorouter.max_threads", "optimizer.max_threads")
+
+
+def _router_setting_args(settings: Any, single_thread: bool = False) -> List[str]:
+    """``routerSettings`` as Freerouting command-line options.
+
+    ``{"autorouter.priority_net_classes": ["DIFF", "ANALOG"], "autorouter.plane_as_priority": True}``
+    becomes ``--router.autorouter.priority_net_classes=DIFF,ANALOG`` and
+    ``--router.autorouter.plane_as_priority=true``. Keys are the names in Freerouting's
+    docs/settings.md under ``router``. Raises ValueError for anything that is not a plain
+    setting: a key of another shape, a value that is not a string, number, boolean or a list
+    of those, or a setting that autoroute has a parameter of its own for. With
+    ``single_thread`` (best-of-N attempts) the thread count is refused too.
+    """
+    if settings is None:
+        return []
+    if not isinstance(settings, dict):
+        raise ValueError("routerSettings must be an object of setting name to value")
+    args: List[str] = []
+    for key, value in settings.items():
+        if not isinstance(key, str) or not _ROUTER_SETTING_KEY.fullmatch(key):
+            raise ValueError(
+                f"routerSettings key {key!r} is not a Freerouting setting name "
+                "(lower-case words joined by dots, e.g. autorouter.priority_net_classes)"
+            )
+        if key in _ROUTER_SETTINGS_OWNED:
+            raise ValueError(
+                f"routerSettings key {key!r}: use autoroute's {_ROUTER_SETTINGS_OWNED[key]} parameter"
+            )
+        if single_thread and key in _ROUTER_THREAD_SETTINGS:
+            raise ValueError(
+                f"routerSettings key {key!r}: with attempts above 1 autoroute runs Freerouting "
+                "single-threaded (-mt 1) so the attempts are comparable; leave the thread count "
+                "out, or use attempts: 1"
+            )
+        items = value if isinstance(value, (list, tuple)) else [value]
+        if not items:
+            raise ValueError(f"routerSettings {key!r}: empty list")
+        parts = []
+        for item in items:
+            if isinstance(item, bool):
+                parts.append("true" if item else "false")
+            elif isinstance(item, (int, float)):
+                parts.append(str(item))
+            elif isinstance(item, str) and item and "\n" not in item:
+                parts.append(item)
+            else:
+                raise ValueError(
+                    f"routerSettings {key!r}: value {item!r} is not a string, number or boolean"
+                )
+        args.append(f"--router.{key}={','.join(parts)}")
+    return args
+
+
+def _no_budget_reason(timeout: Any, requested: Any) -> str:
+    """Why no time budget was passed, for the message when the wait runs out."""
+    try:
+        asked = float(requested) if requested is not None else None
+    except (TypeError, ValueError):
+        asked = None
+    if asked == 0:
+        return "No time budget was passed to it (jobTimeout: 0)."
+    if asked is not None and asked > 0:
+        return (
+            f"The jobTimeout of {requested}s was not passed: a timeout of {timeout}s is too "
+            f"short to leave room for a budget (Freerouting needs at least "
+            f"{_JOB_TIMEOUT_MARGIN_MIN}s after its budget ends to stop and write its result)."
+        )
+    return (
+        f"No time budget was passed to it: a timeout under {2 * _JOB_TIMEOUT_MARGIN_MIN}s "
+        "leaves no room for a useful one. A longer timeout gets a time budget, and with it "
+        "a partial result."
+    )
+
+
 def _build_freerouting_cmd(
     jar_path: str,
     dsn_path: str,
@@ -631,8 +982,18 @@ def _build_freerouting_cmd(
     use_docker: bool,
     single_thread: bool = False,
     rules_path: Optional[str] = None,
+    design_files: Optional[List[str]] = None,
+    job_timeout: Optional[int] = None,
+    router_args: Optional[List[str]] = None,
 ) -> List[str]:
     """Build the command to run Freerouting.
+
+    ``design_files`` go into ``-de`` after the DSN (the board's ``.kicad_dru`` and
+    ``.kicad_pro``, staged beside it). Freerouting tells the files apart by extension.
+
+    ``job_timeout`` (seconds) is passed as ``--router.job_timeout=HH:MM:SS``:
+    Freerouting then stops routing by itself when the time is up and still
+    writes the session file with what it has routed.
 
     ``single_thread`` forces ``-mt 1`` (single-threaded optimisation).
     Freerouting 2.x's multi-threaded optimiser is documented to produce
@@ -643,6 +1004,9 @@ def _build_freerouting_cmd(
     extra = ["-mt", "1"] if single_thread else []
     if rules_path:
         extra += ["-dr", rules_path]
+    if job_timeout:
+        extra.append(f"--router.job_timeout={_hms(job_timeout)}")
+    extra += list(router_args or [])
     required_java = _jar_required_java(jar_path)
     if use_docker:
         docker_exe = _find_docker()
@@ -656,6 +1020,7 @@ def _build_freerouting_cmd(
             extra = [
                 a if a != rules_path else f"/work/{os.path.basename(rules_path)}" for a in extra
             ]
+        work_design = [f"/work/{os.path.basename(f)}" for f in design_files or []]
         return [
             docker_exe,
             "run",
@@ -670,6 +1035,7 @@ def _build_freerouting_cmd(
             f"/app/{jar_name}",
             "-de",
             f"/work/{dsn_name}",
+            *work_design,
             "-do",
             f"/work/{ses_name}",
             "--gui.enabled=false",
@@ -687,6 +1053,7 @@ def _build_freerouting_cmd(
             jar_path,
             "-de",
             dsn_path,
+            *(design_files or []),
             "-do",
             ses_path,
             "--gui.enabled=false",
@@ -758,7 +1125,7 @@ def _trim_shared_freerouting_log(max_bytes: int = 5 * 1024 * 1024) -> None:
     try:
         log_path = Path(tempfile.gettempdir()) / "freerouting" / "freerouting.log"
         if log_path.is_file() and log_path.stat().st_size > max_bytes:
-            with open(log_path, "w", encoding="utf-8"):
+            with open(log_path, "w", encoding="utf-8", newline=""):
                 pass
     except OSError:
         pass
@@ -936,6 +1303,10 @@ class FreeroutingCommands:
 
     def _save_board(self, board_path: str, after: str) -> None:
         """Save self.board to board_path; report a successful save."""
+        # On a case-insensitive file system (Windows, macOS) a boardPath in another letter case
+        # names the same file, but KiCad's save would rename the board and its .kicad_pro to
+        # that case. Save under the name the file already has.
+        board_path = on_disk_name(board_path)
         try:
             with preserve_project_settings(board_path):
                 self.board.Save(board_path)
@@ -1005,7 +1376,7 @@ class FreeroutingCommands:
             track_um = float(m.group(1)) if m else 0.0
             grown = _grow_hole_keepouts(text, edge_um - track_um)
             if grown != text:
-                with open(dsn_path, "w", encoding="utf-8") as fh:
+                with open(dsn_path, "w", encoding="utf-8", newline="") as fh:
                     fh.write(grown)
         except Exception as e:
             logger.warning(f"Edge-clearance keepout adjustment skipped: {e}")
@@ -1085,28 +1456,14 @@ class FreeroutingCommands:
             }
 
         board_path = params.get("boardPath")
-        loaded_path = self.board.GetFileName()
         if not board_path:
-            board_path = loaded_path
+            board_path = self.board.GetFileName()
 
         if not board_path:
             return {
                 "success": False,
                 "message": "No board file path available",
                 "errorDetails": ("Provide boardPath or open a project first"),
-            }
-
-        # The router works on the loaded board and saves it to board_path. A
-        # boardPath naming another file would be overwritten with the loaded
-        # board's copper, so refuse instead of routing the wrong board.
-        if loaded_path and not _same_file(board_path, loaded_path):
-            return {
-                "success": False,
-                "message": "boardPath is not the loaded board",
-                "errorDetails": (
-                    f"autoroute routes the loaded board ({loaded_path}) and saves it. "
-                    f"Open {board_path} with open_board first, then call autoroute."
-                ),
             }
 
         jar_path = params.get("freeroutingJar", DEFAULT_FREEROUTING_JAR)
@@ -1304,20 +1661,41 @@ class FreeroutingCommands:
                 }
             if rules_text:
                 rules_path = os.path.splitext(dsn_path)[0] + ".rules"
-                with open(rules_path, "w", encoding="utf-8") as fh:
+                with open(rules_path, "w", encoding="utf-8", newline="") as fh:
                     fh.write(rules_text)
             else:
                 logger.info(f"signalLayers {signal_layers}: nothing to restrict or cost")
         dsn_size = os.path.getsize(dsn_path)
         logger.info(f"DSN exported: {dsn_size} bytes")
+        # The board's custom rules (.kicad_dru) and minimum track width (.kicad_pro) do not
+        # reach the DSN; Freerouting reads the files themselves. kicadRules: false leaves them out.
+        kicad_rule_files: List[str] = []
+        if params.get("kicadRules", True) is not False:
+            kicad_rule_files = _stage_kicad_rule_files(
+                board_path, os.path.dirname(dsn_path), board_stem
+            )
+        kicad_rules: Optional[Dict[str, Any]] = None
 
         # Step 2: Run Freerouting (single or multiple attempts)
         mode_label = "docker" if use_docker else "direct"
+        job_timeout = _router_time_budget(timeout, params.get("jobTimeout"))
+        try:
+            router_args = _router_setting_args(
+                params.get("routerSettings"), single_thread=attempts > 1
+            )
+        except ValueError as e:
+            return {
+                "success": False,
+                "message": "Invalid routerSettings",
+                "errorDetails": str(e),
+            }
+        best_budget_reached = False
         total_start = time.time()
         attempt_results: List[Dict[str, Any]] = []
         best_score = -1
         best_attempt_idx = -1
         best_proc_stdout = ""
+        rejected_settings: List[str] = []
 
         # If only one attempt, use the legacy maxPasses value (preserves
         # exact backward-compatible behaviour). Otherwise cycle through
@@ -1340,6 +1718,9 @@ class FreeroutingCommands:
                 use_docker,
                 single_thread=single_thread,
                 rules_path=rules_path,
+                design_files=kicad_rule_files,
+                job_timeout=job_timeout,
+                router_args=router_args,
             )
             logger.info(
                 f"Freerouting attempt {idx + 1}/{attempts} "
@@ -1362,13 +1743,30 @@ class FreeroutingCommands:
                     text=True,
                     timeout=timeout,
                     cwd=os.path.dirname(dsn_path),
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 attempt_elapsed = round(time.time() - attempt_start, 1)
+                if kicad_rule_files and kicad_rules is None:
+                    kicad_rules = _kicad_rules_report(
+                        (proc.stdout or "") + (proc.stderr or ""), kicad_rule_files
+                    )
             except subprocess.TimeoutExpired:
                 return {
                     "success": False,
                     "message": f"Freerouting timed out after {timeout}s",
-                    "errorDetails": "Increase timeout or reduce board complexity",
+                    "errorDetails": (
+                        "Increase timeout or reduce board complexity. Nothing it routed was "
+                        "kept: "
+                        "Freerouting writes its result only when it ends"
+                        + (
+                            f", and no session file came out of its own time budget of "
+                            f"{job_timeout}s (--router.job_timeout). Freerouting before 2.4 "
+                            "stops at the budget but writes nothing; use 2.4 or later."
+                            if job_timeout
+                            else ". " + _no_budget_reason(timeout, params.get("jobTimeout"))
+                        )
+                    ),
                     "attempts_completed": idx,
                 }
             except Exception as e:
@@ -1394,14 +1792,22 @@ class FreeroutingCommands:
                         "stderr": (proc.stderr or "")[:200],
                     }
                 )
+                if kicad_rule_files:
+                    attempt_results[-1]["rules_log"] = _rules_log_line(
+                        (proc.stdout or "") + "\n" + (proc.stderr or ""), kicad_rule_files
+                    )
                 if attempts == 1:
-                    return {
+                    failed: Dict[str, Any] = {
                         "success": False,
                         "message": (f"Freerouting exited with code {proc.returncode}{exit_note}"),
                         "errorDetails": proc.stderr or proc.stdout,
                         "elapsed_seconds": attempt_elapsed,
                         "mode": mode_label,
                     }
+                    if kicad_rule_files:
+                        failed["kicad_rules"] = kicad_rules
+                        failed["hint"] = _kicad_rules_hint(kicad_rule_files)
+                    return failed
                 continue
 
             if not os.path.isfile(ses_path):
@@ -1428,12 +1834,19 @@ class FreeroutingCommands:
                 ses_text = fh.read()
             score_info = _score_ses(ses_text, target_nets)
             score = score_info["score"]
+            budget_reached = _TIME_BUDGET_MARKER in ((proc.stdout or "") + (proc.stderr or ""))
+            for key in _rejected_router_settings(
+                (proc.stdout or "") + (proc.stderr or ""), router_args
+            ):
+                if key not in rejected_settings:
+                    rejected_settings.append(key)
             attempt_results.append(
                 {
                     "attempt": idx + 1,
                     "max_passes": attempt_passes,
                     "elapsed_seconds": attempt_elapsed,
                     "ok": True,
+                    "time_budget_reached": budget_reached,
                     **score_info,
                 }
             )
@@ -1447,6 +1860,7 @@ class FreeroutingCommands:
                 best_score = score
                 best_attempt_idx = idx
                 best_proc_stdout = proc.stdout or ""
+                best_budget_reached = budget_reached
                 # Snapshot the SES that produced this score so later
                 # attempts (which overwrite ses_path) don't clobber it.
                 shutil.copy2(ses_path, best_ses_path)
@@ -1454,13 +1868,17 @@ class FreeroutingCommands:
         elapsed = round(time.time() - total_start, 1)
 
         if best_attempt_idx == -1:
-            return {
+            all_failed: Dict[str, Any] = {
                 "success": False,
                 "message": "All Freerouting attempts failed",
                 "errorDetails": "No attempt produced a usable SES file",
                 "elapsed_seconds": elapsed,
                 "attempts": attempt_results,
             }
+            if kicad_rule_files:
+                all_failed["kicad_rules"] = kicad_rules
+                all_failed["hint"] = _kicad_rules_hint(kicad_rule_files)
+            return all_failed
 
         # Restore the winning SES as the canonical output file. Write to a
         # sibling path and rename over ses_path instead of truncating it in
@@ -1488,11 +1906,12 @@ class FreeroutingCommands:
         try:
             with open(ses_path, "r", encoding="utf-8", errors="replace") as fh:
                 routed = _strip_ses_placement(fh.read())
-            with open(import_copy, "w", encoding="utf-8") as fh:
+            with open(import_copy, "w", encoding="utf-8", newline="") as fh:
                 fh.write(routed)
             # The left-out nets' copper is not in the session; lock it so the import
             # keeps it (unlocked tracks are cleared), then put the lock flags back.
             kept = _lock_tracks_of_nets(self.board, self._nets_left_out or [])
+            vias_before = _via_ids(self.board)
             try:
                 result = pcbnew.ImportSpecctraSES(self.board, import_copy)
             finally:
@@ -1507,6 +1926,9 @@ class FreeroutingCommands:
                     "elapsed_seconds": elapsed,
                     "attempts": attempt_results,
                 }
+            via_drills = _restore_via_drills(self.board, routed, vias_before, pcbnew)
+            if via_drills["count"]:
+                logger.info(f"Restored the padstack drill of {via_drills['count']} imported via(s)")
         except Exception as e:
             return {
                 "success": False,
@@ -1571,7 +1993,16 @@ class FreeroutingCommands:
                 "unrouted_connections": unrouted,
             },
             "netClasses": netclass_report,
+            # Vias whose padstack drill the import reset to their net's class drill, put back:
+            # {"count", "changes"} (see _VIA_PADSTACK_RE).
+            "viaDrillsRestored": via_drills,
+            # None when the board has no .kicad_dru / .kicad_pro or kicadRules is false.
+            "kicad_rules": kicad_rules,
             "freerouting_stdout": best_proc_stdout[:1000],
+            "job_timeout_seconds": job_timeout,
+            "router_settings": router_args,
+            "router_settings_rejected": rejected_settings,
+            "time_budget_reached": best_budget_reached,
         }
         if attempts > 1:
             response["attempts"] = attempt_results
@@ -1728,7 +2159,7 @@ class FreeroutingCommands:
                 fd, reconciled_temp = tempfile.mkstemp(
                     suffix=".ses", prefix="reconciled-", dir=os.path.dirname(ses_path) or None
                 )
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                     f.write(fixed_text)
                 import_path = reconciled_temp
                 if remapped:
@@ -1741,7 +2172,9 @@ class FreeroutingCommands:
             logger.warning(f"SES net-name reconciliation skipped ({e}); importing original file")
             import_path = ses_path
 
+        via_drills: Dict[str, Any] = {"count": 0, "changes": {}}
         try:
+            vias_before = _via_ids(self.board)
             result = pcbnew.ImportSpecctraSES(self.board, import_path)
             if not _api_ok(result):
                 return {
@@ -1749,6 +2182,8 @@ class FreeroutingCommands:
                     "message": "SES import failed",
                     "errorDetails": f"ImportSpecctraSES returned: {result}. {_TRACKS_CLEARED_NOTE}",
                 }
+            with open(import_path, "r", encoding="utf-8", errors="replace") as fh:
+                via_drills = _restore_via_drills(self.board, fh.read(), vias_before, pcbnew)
         except Exception as e:
             return {
                 "success": False,
@@ -1777,6 +2212,7 @@ class FreeroutingCommands:
                 "tracks": track_count,
                 "vias": via_count,
             },
+            "viaDrillsRestored": via_drills,
         }
         if remapped:
             # Report the net-name repairs so callers can see the '/'-prefix fix ran.
@@ -1802,6 +2238,8 @@ class FreeroutingCommands:
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 java_version = (proc.stderr or proc.stdout).strip().split("\n")[0]
                 java_ok = _java_version_ok(java_exe, required)

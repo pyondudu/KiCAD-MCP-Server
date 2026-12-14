@@ -128,12 +128,14 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   // Schematic inspection. run_erc, generate_netlist and the view tools work in
   // temporary directories; validate_* run kicad-cli on a copy.
   "find_orphaned_wires",
+  "check_schematic_legibility",
   "find_overlapping_elements",
   "find_wires_crossing_symbols",
   "generate_netlist",
   "get_elements_in_region",
   "get_net_at_point",
   "get_net_connections",
+  "get_component_variant",
   "get_schematic_component",
   "get_schematic_pin_locations",
   "get_schematic_view",
@@ -141,9 +143,11 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set<string>([
   "get_sheet_properties",
   "get_wire_connections",
   "list_floating_labels",
+  "list_variants",
   "list_schematic_components",
   "list_schematic_labels",
   "list_schematic_nets",
+  "list_schematic_rectangles",
   "list_schematic_texts",
   "list_schematic_wires",
   "run_erc",
@@ -181,6 +185,7 @@ export const EXPORT_TOOLS: ReadonlySet<string> = new Set<string>([
   "export_schematic_pdf",
   "export_schematic_svg",
   "export_svg",
+  "export_variant_bom",
   "export_vrml",
 ]);
 

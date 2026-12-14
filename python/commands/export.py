@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pcbnew
 from utils.kicad_cli import kicad_cli_not_found_message, resolve_kicad_cli
+from utils.subprocess_flags import windows_no_console_flags
 
 logger = logging.getLogger("kicad_interface")
 
@@ -52,7 +53,11 @@ class ExportCommands:
             output_dir = params.get("outputDir")
             layers = params.get("layers", [])
             use_protel_extensions = params.get("useProtelExtensions", False)
-            generate_drill_files = params.get("generateDrillFiles", True)
+            # "generateDrillFiles" is the Node tool's name, "includeDrillFiles"
+            # the JSON-RPC schema's.
+            generate_drill_files = params.get(
+                "generateDrillFiles", params.get("includeDrillFiles", True)
+            )
             generate_map_file = params.get("generateMapFile", False)
             use_aux_origin = params.get("useAuxOrigin", False)
 
@@ -132,7 +137,14 @@ class ExportCommands:
                     ]
 
                     try:
-                        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                        result = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                            stdin=subprocess.DEVNULL,
+                            creationflags=windows_no_console_flags(),
+                        )
                         if result.returncode == 0:
                             # Get list of generated drill files
                             for file in os.listdir(output_dir):
@@ -183,7 +195,15 @@ class ExportCommands:
 
             output_path = params.get("outputPath")
             layers = params.get("layers", [])
-            black_and_white = params.get("blackAndWhite", False)
+            # "blackAndWhite" is the Node tool's name; the JSON-RPC schema
+            # declares "colorMode" ("color" / "black_white") instead.
+            color_mode = params.get("colorMode", "color")
+            if color_mode not in ("color", "black_white"):
+                return {
+                    "success": False,
+                    "message": f"colorMode must be 'color' or 'black_white', got {color_mode!r}",
+                }
+            black_and_white = params.get("blackAndWhite", color_mode == "black_white")
             frame_reference = params.get("frameReference", True)
             page_size = params.get("pageSize", "A4")
 
@@ -488,6 +508,8 @@ class ExportCommands:
                 capture_output=True,
                 text=True,
                 timeout=300,  # 5 minute timeout for 3D export
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
             )
 
             if result.returncode != 0:
@@ -650,14 +672,14 @@ class ExportCommands:
                 html.append(f"<td>{value}</td>")
             html.append("</tr>")
         html.append("</table></body></html>")
-        with open(path, "w") as f:
+        with open(path, "w", newline="") as f:
             f.write("\n".join(html))
 
     def _export_bom_json(self, path: str, components: List[Dict[str, Any]]) -> None:
         """Export BOM to JSON format"""
         import json
 
-        with open(path, "w") as f:
+        with open(path, "w", newline="") as f:
             json.dump({"components": components}, f, indent=2)
 
     def _find_kicad_cli(self) -> Optional[str]:
@@ -718,7 +740,7 @@ class ExportCommands:
         logs_dir = Path(project_dir) / "logs"
         logs_dir.mkdir(exist_ok=True)
         dest = str(logs_dir / f"mcp_log_{timestamp}.txt")
-        with open(dest, "w", encoding="utf-8") as f:
+        with open(dest, "w", encoding="utf-8", newline="") as f:
             f.writelines(session_lines)
 
         logger.info(f"[DEV] MCP session log saved to: {dest} ({len(session_lines)} lines)")

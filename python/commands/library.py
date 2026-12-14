@@ -18,6 +18,17 @@ from utils.platform_helper import PlatformHelper
 logger = logging.getLogger("kicad_interface")
 
 
+def footprint_name_pattern(pattern: str) -> "re.Pattern[str]":
+    """Compile a footprint-name search pattern.
+
+    The pattern matches anywhere in a name, case-insensitively. ``*`` matches
+    any run of characters and every other character is literal, so ``3x14+6``
+    and ``0.5`` mean what they say and an unbalanced ``(`` is not an error.
+    """
+    parts = (re.escape(part) for part in pattern.split("*"))
+    return re.compile(".*".join(parts), re.IGNORECASE)
+
+
 class LibraryManager:
     """
     Manages KiCAD footprint libraries
@@ -201,6 +212,16 @@ class LibraryManager:
         # Convert to absolute path
         path = Path(resolved)
 
+        # A stock row can point into the bundle KiCad was installed in; once
+        # the app moves, re-root the same Contents/... suffix onto an
+        # installed bundle (#543).
+        if not path.exists():
+            from utils.kicad_roots import reroot_kicad_app_path
+
+            for candidate in reroot_kicad_app_path(path):
+                if candidate.exists():
+                    return str(candidate)
+
         # Check if path exists
         if path.exists():
             return str(path)
@@ -214,7 +235,14 @@ class LibraryManager:
         possible_paths = [
             "/usr/share/kicad/footprints",
             "/usr/local/share/kicad/footprints",
-            "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints",
+        ]
+
+        # Footprints under every installed macOS bundle (DMG layout,
+        # /Applications/KiCad.app, ~/Applications variants — #543).
+        from utils.kicad_roots import macos_kicad_apps
+
+        possible_paths += [
+            str(app / "Contents" / "SharedSupport" / "footprints") for app in macos_kicad_apps()
         ]
 
         # Prepend Windows install roots from the shared discovery helper (registry
@@ -344,7 +372,8 @@ class LibraryManager:
         Search for footprints matching a pattern
 
         Args:
-            pattern: Search pattern (supports wildcards *, case-insensitive)
+            pattern: Matched anywhere in the name, case-insensitively; ``*``
+                is a wildcard and every other character is literal
             limit: Maximum number of results to return
             library: Only search this library nickname (case-insensitive)
 
@@ -352,11 +381,7 @@ class LibraryManager:
             List of dicts with 'library', 'footprint', and 'full_name' keys
         """
         results = []
-        pattern_lower = pattern.lower()
-
-        # Convert wildcards to regex
-        regex_pattern = pattern_lower.replace("*", ".*")
-        regex = re.compile(regex_pattern)
+        regex = footprint_name_pattern(pattern)
 
         nicknames = list(self.libraries.keys())
         if library:
@@ -366,7 +391,7 @@ class LibraryManager:
             footprints = self.list_footprints(library_nickname)
 
             for footprint in footprints:
-                if regex.search(footprint.lower()):
+                if regex.search(footprint):
                     results.append(
                         {
                             "library": library_nickname,
@@ -433,8 +458,11 @@ class LibraryCommands:
     def search_footprints(self, params: Dict) -> Dict:
         """Search for footprints by pattern"""
         try:
-            # Support both 'pattern' and 'search_term' parameter names
-            pattern = params.get("pattern") or params.get("search_term", "*")
+            # "pattern" is what the Node tool sends, "query" what the JSON-RPC
+            # schema declares, and "search_term" an older name.
+            pattern = (
+                params.get("pattern") or params.get("query") or params.get("search_term") or "*"
+            )
             limit = params.get("limit", 20)
             library_filter = params.get("library")
 
@@ -458,19 +486,41 @@ class LibraryCommands:
             }
 
     def list_library_footprints(self, params: Dict) -> Dict:
-        """List all footprints in a specific library"""
+        """List the footprints in a library, optionally filtered and capped.
+
+        ``filter`` keeps names containing it, case-insensitively, with ``*`` as
+        a wildcard; every other character is literal. ``limit`` caps the list
+        after filtering. ``count`` is the number returned and ``total`` the
+        number that matched before the cap.
+        """
         try:
             library = params.get("library") or params.get("library_name")
             if not library:
                 return {"success": False, "message": "Missing library parameter"}
 
-            footprints = self.library_manager.list_footprints(library)
+            limit = params.get("limit")
+            if limit is not None and (
+                isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+            ):
+                return {"success": False, "message": "limit must be a positive integer"}
+
+            footprints = sorted(self.library_manager.list_footprints(library), key=str.casefold)
+
+            name_filter = params.get("filter")
+            if name_filter:
+                regex = footprint_name_pattern(name_filter)
+                footprints = [name for name in footprints if regex.search(name)]
+
+            total = len(footprints)
+            if limit is not None:
+                footprints = footprints[:limit]
 
             return {
                 "success": True,
                 "library": library,
                 "footprints": footprints,
                 "count": len(footprints),
+                "total": total,
             }
         except Exception as e:
             logger.error(f"Error listing library footprints: {e}")
@@ -481,23 +531,42 @@ class LibraryCommands:
             }
 
     def get_footprint_info(self, params: Dict) -> Dict:
-        """Get information about a specific footprint"""
+        """Get information about a specific footprint.
+
+        The Node tool sends ``library_name`` and ``footprint_name``, the
+        JSON-RPC schema declares ``library`` and ``footprint``; both are read.
+        A footprint given as ``Library:Footprint`` names its own library. With
+        no library at all, every library is searched.
+        """
         try:
-            footprint_spec = params.get("footprint_name")
+            footprint_spec = params.get("footprint_name") or params.get("footprint")
             if not footprint_spec:
                 return {"success": False, "message": "Missing footprint parameter"}
 
-            # Try to find the footprint
-            result = self.library_manager.find_footprint(footprint_spec)
+            library = params.get("library_name") or params.get("library")
+            if library:
+                if ":" not in footprint_spec:
+                    footprint_spec = f"{library}:{footprint_spec}"
+                elif footprint_spec.split(":", 1)[0] != library:
+                    return {
+                        "success": False,
+                        "message": (
+                            f"Footprint {footprint_spec} is not in library {library}; "
+                            "pass the footprint name alone, or a matching library"
+                        ),
+                    }
 
-            if result:
-                library_path, footprint_name = result
-                # Extract library nickname from path
-                library_nickname = None
-                for nick, path in self.library_manager.libraries.items():
-                    if path == library_path:
-                        library_nickname = nick
-                        break
+            result = self.library_manager.find_footprint(footprint_spec)
+            if not result:
+                return {"success": False, "message": f"Footprint not found: {footprint_spec}"}
+
+            library_path, footprint_name = result
+            # Extract library nickname from path
+            library_nickname = None
+            for nick, path in self.library_manager.libraries.items():
+                if path == library_path:
+                    library_nickname = nick
+                    break
 
             # Minimal info — always returned even if the parser fails
             info: Dict = {

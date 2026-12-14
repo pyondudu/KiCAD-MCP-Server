@@ -6,7 +6,7 @@
 
 # KiCAD MCP Server
 
-[🇺🇸 **English** (EN)](README.md) &nbsp;•&nbsp; [🇩🇪 **Deutsch** (DE)](README.de.md) &nbsp;•&nbsp; [🇨🇳 **中文** (ZH)](#)
+[🇺🇸 **English** (EN)](README.md) &nbsp;•&nbsp; [🇩🇪 **Deutsch** (DE)](README.de.md) &nbsp;•&nbsp; [🇨🇳 **中文** (ZH)](#) &nbsp;•&nbsp; [🇹🇷 **Türkçe** (TR)](README.tr.md)
 
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](../LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey.svg)](../docs/PLATFORM_GUIDE.md)
@@ -16,13 +16,9 @@
 
 </div>
 
-<!-- prettier-ignore-start -->
-<div align="center">
-
-#### 我们的新论坛已上线：https://forum.orchis.ai — 有问题？有建议？想展示你的作品？
-
-</div>
-<!-- prettier-ignore-end -->
+> **Konnect 现已更名为 Konnect-EDA。** [Konnect-EDA](https://github.com/Orchis-ai-LLC/Konnect-EDA)
+> 源自本项目，是 Orchis.ai 推出的原生 KiCad 10 插件。**学生、爱好者和个人开发者可免费使用，1.0 之后依然免费。**
+> 只有企业需要商业许可证。详情请见 [konnect-eda.orchis.ai](https://konnect-eda.orchis.ai)。KiCAD MCP Server 仍然开源（MIT）并持续维护。
 
 #
 

@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from utils.file_io import read_text_preserve_newline, write_text_atomic
 from utils.sexpr_format import (
     QUOTED_VALUE,
     QUOTED_VALUE_SKIP,
@@ -121,13 +122,23 @@ class DynamicSymbolLoader:
         except Exception:  # pragma: no cover - defensive; helper is stdlib-only
             root_symbol_dirs = []
 
+        # Symbols under every installed macOS bundle (#543).
+        try:
+            from utils.kicad_roots import macos_kicad_apps
+
+            macos_symbol_dirs = [
+                app / "Contents" / "SharedSupport" / "symbols" for app in macos_kicad_apps()
+            ]
+        except Exception:  # pragma: no cover - defensive; helper is stdlib-only
+            macos_symbol_dirs = []
+
         possible_paths = root_symbol_dirs + [
             Path("C:/Program Files/KiCad/10.0/share/kicad/symbols"),
             Path("/usr/share/kicad/symbols"),
             Path("/usr/local/share/kicad/symbols"),
             Path("C:/Program Files/KiCad/9.0/share/kicad/symbols"),
             Path("C:/Program Files/KiCad/8.0/share/kicad/symbols"),
-            Path("/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols"),
+            *macos_symbol_dirs,
             Path.home() / ".local" / "share" / "kicad" / "10.0" / "symbols",
             Path.home() / ".local" / "share" / "kicad" / "9.0" / "symbols",
             Path.home() / "Documents" / "KiCad" / "10.0" / "3rdparty" / "symbols",
@@ -267,16 +278,23 @@ class DynamicSymbolLoader:
 
     def _resolve_sym_uri(self, uri: str) -> Optional[str]:
         """Resolve environment variables in a sym-lib-table URI."""
+        # Symbols under every installed macOS bundle (#543) first, so a
+        # ${KICAD*_SYMBOL_DIR} row resolves to the installed bundle.
+        from utils.kicad_roots import macos_kicad_apps
+
+        macos_symbol_dirs = [
+            str(app / "Contents" / "SharedSupport" / "symbols") for app in macos_kicad_apps()
+        ]
         env_map = {
             "KICAD10_SYMBOL_DIR": [
                 "/usr/share/kicad/symbols",
                 "C:/Program Files/KiCad/10.0/share/kicad/symbols",
-                "/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols",
+                *macos_symbol_dirs,
             ],
             "KICAD9_SYMBOL_DIR": [
                 "C:/Program Files/KiCad/9.0/share/kicad/symbols",
                 "/usr/share/kicad/symbols",
-                "/Applications/KiCad/KiCad.app/Contents/SharedSupport/symbols",
+                *macos_symbol_dirs,
             ],
             "KICAD8_SYMBOL_DIR": [
                 "C:/Program Files/KiCad/8.0/share/kicad/symbols",
@@ -293,6 +311,14 @@ class DynamicSymbolLoader:
                 # Fallback: try OS env
                 if var in os.environ:
                     return result.replace(f"${{{var}}}", os.environ[var])
+        # A bare absolute row into a moved bundle: re-root it (#543).
+        result_path = Path(result)
+        if result_path.is_absolute() and not result_path.exists():
+            from utils.kicad_roots import reroot_kicad_app_path
+
+            for rerooted in reroot_kicad_app_path(result_path):
+                if rerooted.exists():
+                    return str(rerooted)
         return result
 
     def _extract_symbol_block(self, text: str, symbol_name: str) -> Optional[str]:
@@ -582,10 +608,10 @@ class DynamicSymbolLoader:
         Inject a symbol definition into a schematic's lib_symbols section.
         Uses text manipulation to preserve file formatting.
         """
+        schematic_path = Path(schematic_path)
         full_name = f"{library_name}:{symbol_name}"
 
-        with open(schematic_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        content, newline = read_text_preserve_newline(schematic_path)
 
         # Check if symbol already exists
         if f'(symbol "{full_name}"' in content:
@@ -617,8 +643,7 @@ class DynamicSymbolLoader:
         # Insert the symbol block just before the closing ) of lib_symbols
         content = content[:lib_sym_end] + "\n    " + indented_block + "\n  " + content[lib_sym_end:]
 
-        with open(schematic_path, "w", encoding="utf-8") as f:
-            f.write(content)
+        write_text_atomic(schematic_path, content, newline)
 
         # Handle both Path objects and strings
         sch_name = schematic_path.name if hasattr(schematic_path, "name") else str(schematic_path)
@@ -629,7 +654,7 @@ class DynamicSymbolLoader:
     def _extract_paren_block(text: str, start: int) -> str:
         """Return the substring from text[start] up to and including the matching closing paren."""
         end = match_paren(text, start)
-        return text[start : end + 1] if end != -1 else text[start:]
+        return text[start : end + 1] if end >= 0 else text[start:]
 
     def _extract_lib_property_positions(
         self,
@@ -1053,8 +1078,7 @@ class DynamicSymbolLoader:
 
         body = "\n".join(part for part in [properties_str, pins_str, instances_str] if part)
 
-        with open(schematic_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        content, newline = read_text_preserve_newline(schematic_path)
 
         # Emit the KiCad 10-only symbol attributes only into files whose declared
         # format version accepts them (#351). A KiCad 8 or 9 file never contains
@@ -1095,8 +1119,7 @@ class DynamicSymbolLoader:
         else:
             content = content[:insert_at] + instance_block + "\n  " + content[insert_at:]
 
-        with open(schematic_path, "w", encoding="utf-8") as f:
-            f.write(content)
+        write_text_atomic(schematic_path, content, newline)
 
         logger.info(f"Added component instance {reference} ({full_lib_id}) at ({x}, {y})")
         return True

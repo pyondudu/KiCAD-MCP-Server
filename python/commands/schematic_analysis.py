@@ -16,6 +16,7 @@ from commands.pin_locator import PinLocator
 from commands.wire_connectivity import _parse_virtual_connections, _to_iu
 from commands.wire_dragger import WireDragger
 from sexpdata import Symbol
+from utils.kicad_version import kicad_major_version
 
 logger = logging.getLogger("kicad_interface")
 
@@ -88,7 +89,7 @@ def _parse_symbols(sexp_data: list) -> List[Dict[str, Any]]:
     """
     Parse all placed symbol instances from the schematic S-expression.
 
-    Returns list of dicts: {reference, lib_id, x, y, rotation, mirror_x, mirror_y, is_power}
+    Returns list of dicts: {reference, lib_id, x, y, rotation, mirror_x, mirror_y, is_power, unit}
     """
     symbols = []
     for item in sexp_data:
@@ -103,6 +104,7 @@ def _parse_symbols(sexp_data: list) -> List[Dict[str, Any]]:
         is_power = False
         mirror_x = False
         mirror_y = False
+        unit = 1
 
         for sub in item:
             if isinstance(sub, list) and len(sub) >= 2:
@@ -113,6 +115,8 @@ def _parse_symbols(sexp_data: list) -> List[Dict[str, Any]]:
                     y = float(sub[2])
                     if len(sub) >= 4:
                         rotation = float(sub[3])
+                elif sub[0] == Symbol("unit"):
+                    unit = int(sub[1])
                 elif sub[0] == Symbol("mirror"):
                     m = str(sub[1])
                     if m == "x":
@@ -135,6 +139,7 @@ def _parse_symbols(sexp_data: list) -> List[Dict[str, Any]]:
                 "mirror_x": mirror_x,
                 "mirror_y": mirror_y,
                 "is_power": is_power,
+                "unit": unit,
             }
         )
     return symbols
@@ -748,6 +753,40 @@ def _compute_pin_positions_direct(
     return result
 
 
+def _compute_pin_outward_directions(
+    sym: Dict[str, Any], pin_defs: Dict[str, Dict]
+) -> List[Tuple[float, float, float, float]]:
+    """
+    For each pin, return (x, y, ux, uy): the pin's connection point and the unit
+    vector pointing away from the symbol body, in sheet coordinates.
+
+    A library pin's angle points from its connection point toward the body, so
+    the outward direction is the opposite one. Both points are transformed with
+    the symbol's rotation and mirroring, the same way as the pin positions.
+    """
+    sym_x = sym["x"]
+    sym_y = sym["y"]
+    rotation = sym["rotation"]
+    mirror_x = sym.get("mirror_x", False)
+    mirror_y = sym.get("mirror_y", False)
+
+    result = []
+    for pin_data in pin_defs.values():
+        px, py = float(pin_data["x"]), float(pin_data["y"])
+        angle = math.radians(float(pin_data.get("angle", 0.0)))
+        inner_x = px + math.cos(angle)
+        inner_y = py + math.sin(angle)
+        x, y = WireDragger.pin_world_xy(px, py, sym_x, sym_y, rotation, mirror_x, mirror_y)
+        ix, iy = WireDragger.pin_world_xy(
+            inner_x, inner_y, sym_x, sym_y, rotation, mirror_x, mirror_y
+        )
+        dx, dy = x - ix, y - iy
+        norm = math.hypot(dx, dy)
+        if norm > 0:
+            result.append((x, y, dx / norm, dy / norm))
+    return result
+
+
 def find_wires_crossing_symbols(schematic_path: Path) -> List[Dict[str, Any]]:
     """
     Find all wires that cross over component symbol bodies.
@@ -798,39 +837,12 @@ def find_wires_crossing_symbols(schematic_path: Path) -> List[Dict[str, Any]]:
         for pos in pin_positions.values():
             pin_set.add((pos[0], pos[1]))
 
-        # Outward direction of each pin (from its body end to its connection
-        # point). A wire leaving a pin in that direction is not crossing the
-        # symbol even when graphics such as an LED's light arrows push the
-        # bbox past the pin tip (rotated LED: the cathode wire was reported).
-        pin_outward: Dict[Tuple[float, float], Tuple[float, float]] = {}
-        for pin_num, pdata in pin_defs.items():
-            px, py = float(pdata["x"]), float(pdata["y"])
-            length = float(pdata.get("length", 0) or 0)
-            if length <= 0:
-                continue
-            ang = math.radians(float(pdata.get("angle", 0) or 0))
-            bx, by = px + length * math.cos(ang), py + length * math.sin(ang)
-            cx, cy = pin_positions[pin_num]
-            wx, wy = WireDragger.pin_world_xy(
-                bx,
-                by,
-                sym["x"],
-                sym["y"],
-                sym["rotation"],
-                sym.get("mirror_x", False),
-                sym.get("mirror_y", False),
-            )
-            ox, oy = cx - wx, cy - wy
-            norm = math.hypot(ox, oy)
-            if norm > 0:
-                pin_outward[(cx, cy)] = (ox / norm, oy / norm)
-
         symbol_data.append(
             {
                 "sym": sym,
                 "bbox": bbox,
                 "pin_set": pin_set,
-                "pin_outward": pin_outward,
+                "pin_outward": _compute_pin_outward_directions(sym, pin_defs),
             }
         )
 
@@ -865,30 +877,30 @@ def find_wires_crossing_symbols(schematic_path: Path) -> List[Dict[str, Any]]:
                 dx, dy = ex - sx, ey - sy
                 length = math.sqrt(dx * dx + dy * dy)
                 if length > 0:
+                    # A wire that leaves the pin straight away from the body is a
+                    # normal connection, even where the bbox reaches past the pin
+                    # tip (an LED's emission arrows, for example).
+                    px, py = (sx, sy) if start_at_pin else (ex, ey)
+                    wx, wy = (
+                        (dx / length, dy / length) if start_at_pin else (-dx / length, -dy / length)
+                    )
+                    if any(
+                        abs(px - ox) < pin_tolerance
+                        and abs(py - oy) < pin_tolerance
+                        and wx * ux + wy * uy > 0.999
+                        for ox, oy, ux, uy in sd["pin_outward"]
+                    ):
+                        continue
                     nudge = min(0.2, length * 0.5)
                     ux, uy = dx / length, dy / length
                     if start_at_pin:
                         nsx, nsy = sx + ux * nudge, sy + uy * nudge
                         if not _line_segment_intersects_aabb(nsx, nsy, ex, ey, bx1, by1, bx2, by2):
                             continue  # Wire terminates at pin from outside
-                        pin_xy, away = (sx, sy), (ux, uy)
                     else:
                         nex, ney = ex - ux * nudge, ey - uy * nudge
                         if not _line_segment_intersects_aabb(sx, sy, nex, ney, bx1, by1, bx2, by2):
                             continue  # Wire terminates at pin from outside
-                        pin_xy, away = (ex, ey), (-ux, -uy)
-                    # Leaves the pin straight outward, along the pin's own axis.
-                    out = next(
-                        (
-                            d
-                            for (px, py), d in sd["pin_outward"].items()
-                            if abs(pin_xy[0] - px) < pin_tolerance
-                            and abs(pin_xy[1] - py) < pin_tolerance
-                        ),
-                        None,
-                    )
-                    if out and away[0] * out[0] + away[1] * out[1] > 0.999:
-                        continue
 
             sym = sd["sym"]
             collisions.append(
@@ -907,6 +919,75 @@ def find_wires_crossing_symbols(schematic_path: Path) -> List[Dict[str, Any]]:
             )
 
     return collisions
+
+
+def find_pins_on_wire_interiors(schematic_path: Path) -> List[Dict[str, Any]]:
+    """
+    Find symbol pins drawn on the interior of a wire segment without being connected to it.
+
+    KiCad joins a pin to a wire only where the wire ends, or where a junction sits
+    on the pin. A wire drawn straight through a pin leaves the pin unconnected,
+    but the drawing reads as if it were on the wire's net (#522).
+
+    A pin is reported for each wire whose interior it lies on, unless a junction
+    sits on it. A wire that ends at the pin can't have it on its interior, so it is
+    never reported for that wire. Another wire ending there, a label, a no-connect
+    flag or another pin at that point joins the pin but does not split the wire, so
+    they don't count (kicad-cli 10.0.7 netlists in #522 and #533). Power symbols are
+    included; template symbols are not.
+
+    KiCad 9 and older do not honour the junction: kicad-cli 9.0.2 leaves the pin
+    unconnected until the wire is split there, so on those versions a pin under a
+    junction is reported too.
+
+    Uses exact KiCad IU matching, like find_orphaned_wires.
+
+    Returns a list of dicts:
+        {"component": {"reference", "libId", "position"}, "pin": str,
+         "pinPosition": {"x", "y"}, "wire": {"start": {"x", "y"}, "end": {"x", "y"}}}
+    """
+    sexp_data = _load_sexp(schematic_path)
+    wires_mm = _parse_wires(sexp_data)
+    wires_iu = [(_to_iu(*w["start"]), _to_iu(*w["end"])) for w in wires_mm]
+    major = kicad_major_version()
+    junction_joins = major is None or major >= 10
+    junctions = _junction_points(sexp_data) if junction_joins else set()
+    lib_defs = _extract_lib_symbols(sexp_data)
+
+    found: List[Dict[str, Any]] = []
+    for sym in _parse_symbols(sexp_data):
+        ref = sym["reference"]
+        if not ref or ref.startswith("_TEMPLATE"):
+            continue
+        # Only this instance's unit and the pins shared by all units (unit 0).
+        pin_defs = {
+            num: pin
+            for num, pin in lib_defs.get(sym["lib_id"], {}).get("pins", {}).items()
+            if pin.get("unit", 0) in (0, sym["unit"])
+        }
+        for pin_num, (px, py) in sorted(_compute_pin_positions_direct(sym, pin_defs).items()):
+            pin_iu = _to_iu(px, py)
+            if pin_iu in junctions:
+                continue
+            for w, seg in zip(wires_mm, wires_iu):
+                if not _iu_strictly_inside(pin_iu, seg):
+                    continue
+                found.append(
+                    {
+                        "component": {
+                            "reference": ref,
+                            "libId": sym["lib_id"],
+                            "position": {"x": sym["x"], "y": sym["y"]},
+                        },
+                        "pin": pin_num,
+                        "pinPosition": {"x": px, "y": py},
+                        "wire": {
+                            "start": {"x": w["start"][0], "y": w["start"][1]},
+                            "end": {"x": w["end"][0], "y": w["end"][1]},
+                        },
+                    }
+                )
+    return found
 
 
 def _at_point(item: list) -> Optional[Tuple[int, int]]:
@@ -939,6 +1020,36 @@ def _junction_points(sexp_data: list) -> Set[Tuple[int, int]]:
     points: Set[Tuple[int, int]] = set()
     for item in sexp_data:
         if isinstance(item, list) and item and item[0] == Symbol("junction"):
+            pt = _at_point(item)
+            if pt:
+                points.add(pt)
+    return points
+
+
+def _bus_entry_points(sexp_data: list) -> Set[Tuple[int, int]]:
+    """Endpoints of bus entries: (at X Y) and (at X + size_X, Y + size_Y)."""
+    points: Set[Tuple[int, int]] = set()
+    for item in sexp_data:
+        if not isinstance(item, list) or not item or item[0] != Symbol("bus_entry"):
+            continue
+        at = None
+        size = None
+        for sub in item:
+            if isinstance(sub, list) and sub:
+                if sub[0] == Symbol("at") and len(sub) >= 3:
+                    at = (float(sub[1]), float(sub[2]))
+                elif sub[0] == Symbol("size") and len(sub) >= 3:
+                    size = (float(sub[1]), float(sub[2]))
+        if at and size:
+            points.add(_to_iu(at[0], at[1]))
+            points.add(_to_iu(at[0] + size[0], at[1] + size[1]))
+    return points
+
+
+def _no_connect_points(sexp_data: list) -> Set[Tuple[int, int]]:
+    points: Set[Tuple[int, int]] = set()
+    for item in sexp_data:
+        if isinstance(item, list) and item and item[0] == Symbol("no_connect"):
             pt = _at_point(item)
             if pt:
                 points.add(pt)
@@ -1000,7 +1111,7 @@ def find_orphaned_wires(schematic_path: Path) -> Dict[str, Any]:
     try:
         from commands.schematic import SchematicLoadError, SchematicManager
 
-        locator = PinLocator()
+        locator = PinLocator(memoize_pins=True)
         sch = SchematicManager.load_schematic(str(schematic_path))
         for symbol in sch.symbol:
             try:
@@ -1035,15 +1146,17 @@ def find_orphaned_wires(schematic_path: Path) -> Dict[str, Any]:
         except Exception as e:
             logger.warning(f"Could not extract power symbol anchors: {e}")
 
-    # --- anchors: hierarchical labels, sheet pins, junctions ---
+    # --- anchors: hierarchical labels, sheet pins, junctions, bus entries, no-connects ---
     # A wire to a hierarchical label (child sheet) or to a sheet pin (parent
     # sheet) is how a net crosses the hierarchy. Leaving them out reported
     # every such wire as orphaned, so pruning "orphans" on a real hierarchical
     # design deleted live wires back through whole nets.
     hier_iu = _hierarchy_anchor_points(sexp_data)
     junction_iu = _junction_points(sexp_data)
+    bus_entry_iu = _bus_entry_points(sexp_data)
+    no_connect_iu = _no_connect_points(sexp_data)
 
-    anchored_iu = pin_iu | label_iu | power_iu | hier_iu
+    anchored_iu = pin_iu | label_iu | power_iu | hier_iu | bus_entry_iu | no_connect_iu
 
     # --- classify each wire ---
     orphaned: List[Dict[str, Any]] = []
@@ -1054,7 +1167,7 @@ def find_orphaned_wires(schematic_path: Path) -> Dict[str, Any]:
             if iu_to_count[pt_iu] > 1:
                 continue  # shared with another wire → connected
             if pt_iu in anchored_iu:
-                continue  # touches a pin or label → connected
+                continue  # touches a pin, label, power, bus entry, or no-connect → connected
             if pt_iu in junction_iu and any(
                 _iu_strictly_inside(pt_iu, seg) for j, seg in enumerate(wires_iu) if j != i
             ):

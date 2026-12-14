@@ -14,6 +14,8 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import List, Optional
 
+from utils.subprocess_flags import windows_no_console_flags
+
 logger = logging.getLogger(__name__)
 
 
@@ -92,13 +94,21 @@ class KiCADProcessManager:
                 # Check for actual pcbnew/kicad binaries (not python scripts)
                 # Use exact process name matching to avoid matching our own kicad_interface.py
                 result = subprocess.run(
-                    ["pgrep", "-x", "pcbnew|kicad"], capture_output=True, text=True
+                    ["pgrep", "-x", "pcbnew|kicad"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 if result.returncode == 0:
                     return True
                 # Also check with -f for full path matching, but exclude our script
                 result = subprocess.run(
-                    ["pgrep", "-f", "/pcbnew|/kicad"], capture_output=True, text=True
+                    ["pgrep", "-f", "/pcbnew|/kicad"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 # Double-check it's not our own process
                 if result.returncode == 0:
@@ -106,7 +116,11 @@ class KiCADProcessManager:
                     for pid in pids:
                         try:
                             cmdline = subprocess.run(
-                                ["ps", "-p", pid, "-o", "command="], capture_output=True, text=True
+                                ["ps", "-p", pid, "-o", "command="],
+                                capture_output=True,
+                                text=True,
+                                stdin=subprocess.DEVNULL,
+                                creationflags=windows_no_console_flags(),
                             )
                             if "kicad_interface.py" not in cmdline.stdout:
                                 return True
@@ -115,8 +129,15 @@ class KiCADProcessManager:
                 return False
 
             elif system == "Darwin":  # macOS
+                # Match the GUI binaries by exact process name. This server runs on
+                # KiCad's bundled Python inside KiCad.app, so a full-command-line
+                # match on "KiCad" would always find the server itself.
                 result = subprocess.run(
-                    ["pgrep", "-f", "KiCad|pcbnew"], capture_output=True, text=True
+                    ["pgrep", "-x", "kicad|pcbnew|eeschema"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
                 return result.returncode == 0
 
@@ -166,6 +187,8 @@ class KiCADProcessManager:
                 encoding="mbcs" if system == "Windows" else None,
                 errors="ignore" if system == "Windows" else None,
                 timeout=5 if system == "Windows" else None,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
             )
             if result.returncode == 0:
                 exe_path = result.stdout.strip().split("\n")[0]
@@ -180,10 +203,12 @@ class KiCADProcessManager:
                 Path("/usr/bin/kicad"),
             ]
         elif system == "Darwin":  # macOS
-            candidates = [
-                Path("/Applications/KiCad/KiCad.app/Contents/MacOS/kicad"),
-                Path("/Applications/KiCad/pcbnew.app/Contents/MacOS/pcbnew"),
-            ]
+            # Every installed bundle (DMG layout, /Applications/KiCad.app,
+            # ~/Applications variants — #543), then the standalone pcbnew app.
+            from utils.kicad_roots import macos_kicad_apps
+
+            candidates = [app / "Contents" / "MacOS" / "kicad" for app in macos_kicad_apps()]
+            candidates.append(Path("/Applications/KiCad/pcbnew.app/Contents/MacOS/pcbnew"))
         elif system == "Windows":
             from utils.kicad_roots import kicad_install_roots
 
@@ -246,9 +271,10 @@ class KiCADProcessManager:
                 # Windows: Use CREATE_NEW_PROCESS_GROUP to detach
                 subprocess.Popen(
                     cmd,
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                    creationflags=windows_no_console_flags(subprocess.CREATE_NEW_PROCESS_GROUP),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
                 )
             else:
                 # Unix: Use nohup or start in background
@@ -257,6 +283,8 @@ class KiCADProcessManager:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
                 )
 
             # Wait for process to start
@@ -291,7 +319,13 @@ class KiCADProcessManager:
 
         try:
             if system in ["Linux", "Darwin"]:
-                result = subprocess.run(["ps", "aux"], capture_output=True, text=True)
+                result = subprocess.run(
+                    ["ps", "aux"],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_no_console_flags(),
+                )
                 for line in result.stdout.split("\n"):
                     # Only match actual KiCAD binaries, not our MCP server processes
                     if (

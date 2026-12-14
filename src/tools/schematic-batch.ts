@@ -5,6 +5,13 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { reportsAppliedWork } from "./failure-as-error.js";
+
+/** The references a batch placed, in order, each once (a multi-unit part
+ * places one entry per unit under one reference). */
+export function placedReferences(added: { reference?: string }[]): string {
+  return [...new Set(added.map((a) => a.reference).filter(Boolean))].join(", ");
+}
 
 export function registerSchematicBatchTools(server: McpServer, callKicadScript: Function) {
   // Add many components at once
@@ -17,7 +24,14 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
         .array(
           z.object({
             symbol: z.string().describe("'Library:SymbolName' (e.g., Device:R)"),
-            reference: z.string().describe("Reference designator (e.g., R1)"),
+            reference: z
+              .string()
+              .optional()
+              .describe(
+                "Reference designator (e.g., R1). Required except for power symbols: for " +
+                  'power:GND, … omit it or pass "#PWR?" to use the next free #PWRnn in the ' +
+                  "project (power:PWR_FLAG: #FLGnn); the reply names the number chosen.",
+              ),
             value: z.string().optional(),
             footprint: z.string().optional(),
             position: z.object({ x: z.number(), y: z.number() }).optional(),
@@ -51,8 +65,11 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
     async (args: any) => {
       const r = await callKicadScript("batch_add_components", args);
       if (r.success === false && r.message)
-        return { content: [{ type: "text", text: `Failed: ${r.message}` }] };
+        return { content: [{ type: "text", text: `Failed: ${r.message}` }], isError: true };
       const lines = [`Added ${r.added_count} component(s), ${r.error_count} error(s).`];
+      // Power symbols sent without a reference come back as #PWRnn/#FLGnn,
+      // so name every placed reference: the caller needs them for wiring.
+      if (r.added?.length) lines.push(`  placed: ${placedReferences(r.added)}`);
       const xy = (p: any) => (p ? `(${p.x}, ${p.y})` : "?");
       const box = (b: any) => (b ? `[${b.x_min}, ${b.y_min}]–[${b.x_max}, ${b.y_max}]` : "?");
       for (const a of r.added || []) {
@@ -96,7 +113,7 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
     async (args: any) => {
       const r = await callKicadScript("batch_edit_schematic_components", args);
       if (r.success === false && r.message)
-        return { content: [{ type: "text", text: `Failed: ${r.message}` }] };
+        return { content: [{ type: "text", text: `Failed: ${r.message}` }], isError: true };
       const lines = [`Updated ${r.updated_count}, ${r.error_count} error(s).`];
       for (const e of r.errors || []) lines.push(`  ✗ ${e.reference}: ${e.error}`);
       return { content: [{ type: "text", text: lines.join("\n") }] };
@@ -233,8 +250,10 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
     },
     async (args: any) => {
       const r = await callKicadScript("batch_add_no_connects", args);
-      if (r.success === false && r.message)
-        return { content: [{ type: "text", text: `Failed: ${r.message}` }] };
+      // A partial batch answers success=false with the pins it did write in `placed`: that is not
+      // an error, or an agent retries and writes those pins a second time.
+      if (r.success === false && r.message && !reportsAppliedWork(r))
+        return { content: [{ type: "text", text: `Failed: ${r.message}` }], isError: true };
       const lines = [r.message];
       for (const f of r.failed || []) lines.push(`  ✗ ${f.componentRef}/${f.pinName}: ${f.reason}`);
       return { content: [{ type: "text", text: lines.join("\n") }] };
@@ -244,7 +263,7 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
   // Net labels on many pins
   server.tool(
     "batch_connect",
-    "Place net labels on multiple pins in one call to wire nets quickly. 'connections' is a map {reference: {pin: netName}} where pin is a number or name. labelType selects 'label' (sheet-local, the default) or 'global_label' (connects across all sheets by name — use this for power rails and any net that spans sheets). For local labels, if a facing label for the same net is nearby a wire is drawn instead of a duplicate label; global labels are placed one-per-pin since they join their net by name. Set replace=true to clear any existing label at a pin first. Warns about power nets missing a PWR_FLAG.",
+    "Place net labels on multiple pins in one call to wire nets quickly. 'connections' is a map {reference: {pin: netName}} where pin is a number or name. labelType selects 'label' (sheet-local, the default) or 'global_label' (connects across all sheets by name — use this for power rails and any net that spans sheets). For local labels, if a facing label for the same net is nearby a wire is drawn instead of a duplicate label; global labels are placed one-per-pin since they join their net by name. Set replace=true to clear any existing label at a pin first. Warns about power nets that have no PWR_FLAG, saying what a flag does and that one belongs only where the rail is supplied from off the sheet (a connector or a battery). Labels can land on Reference/Value text placed earlier; run autoplace_schematic_fields afterwards to move that text clear (connectivity is not touched).",
     {
       schematicPath: z.string().describe("Path to the .kicad_sch file"),
       connections: z
@@ -262,11 +281,19 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
         .optional()
         .default(false)
         .describe("Delete existing labels at each pin before placing (default false)"),
+      stubLength: z
+        .number()
+        .optional()
+        .describe(
+          "Draw a wire this long (mm) out of each pin and put the label at its end, so the label doesn't sit on the pin number and name. 2.54 is typical; default 0 (label on the pin).",
+        ),
     },
     async (args: any) => {
       const r = await callKicadScript("batch_connect", args);
-      if (r.success === false && r.message)
-        return { content: [{ type: "text", text: `Failed: ${r.message}` }] };
+      // A partial batch answers success=false with the pins it did write in `placed`: that is not
+      // an error, or an agent retries and writes those pins a second time.
+      if (r.success === false && r.message && !reportsAppliedWork(r))
+        return { content: [{ type: "text", text: `Failed: ${r.message}` }], isError: true };
       const lines = [r.message];
       for (const f of r.failed || []) lines.push(`  ✗ ${f.ref}/${f.pin}: ${f.reason}`);
       for (const w of r.warnings || []) lines.push(`  ⚠ ${w}`);
@@ -277,14 +304,20 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
   // Place + wire in one call
   server.tool(
     "batch_add_and_connect",
-    "Place multiple components AND wire their nets in a single call — the fewest-round-trip way to build a subcircuit. Each component is like batch_add_components plus an optional 'nets' map {pin: netName}. Components are placed first, then nets are connected via batch_connect. labelType selects 'label' (sheet-local, default) or 'global_label' (cross-sheet by name) for all the nets wired in this call.",
+    "Place multiple components AND wire their nets in a single call — the fewest-round-trip way to build a subcircuit. Each component is like batch_add_components plus an optional 'nets' map {pin: netName}. Components are placed first, then nets are connected via batch_connect. labelType selects 'label' (sheet-local, default) or 'global_label' (cross-sheet by name) for all the nets wired in this call. Labels can land on Reference/Value text placed earlier; run autoplace_schematic_fields afterwards to move that text clear (connectivity is not touched).",
     {
       schematicPath: z.string().describe("Path to the .kicad_sch file"),
       components: z
         .array(
           z.object({
             symbol: z.string(),
-            reference: z.string(),
+            reference: z
+              .string()
+              .optional()
+              .describe(
+                "Reference designator. Optional only for power symbols, which get the next " +
+                  "free #PWRnn (PWR_FLAG: #FLGnn); their nets follow the number chosen.",
+              ),
             value: z.string().optional(),
             footprint: z.string().optional(),
             position: z.object({ x: z.number(), y: z.number() }).optional(),
@@ -303,14 +336,19 @@ export function registerSchematicBatchTools(server: McpServer, callKicadScript: 
         .describe(
           "Label kind used to wire the nets: 'label' = sheet-local (default); 'global_label' = cross-sheet by name",
         ),
+      stubLength: z
+        .number()
+        .optional()
+        .describe("Wire stub (mm) between each pin and its label, as in batch_connect (default 0)"),
       origin_x: z.number().optional(),
       origin_y: z.number().optional(),
     },
     async (args: any) => {
       const r = await callKicadScript("batch_add_and_connect", args);
       if (r.success === false && r.message)
-        return { content: [{ type: "text", text: `Failed: ${r.message}` }] };
+        return { content: [{ type: "text", text: `Failed: ${r.message}` }], isError: true };
       const lines = [r.message];
+      if (r.added?.length) lines.push(`  placed: ${placedReferences(r.added)}`);
       for (const e of r.errors || []) lines.push(`  ✗ add ${e.reference}: ${e.error}`);
       for (const f of r.failed_connections || [])
         lines.push(`  ✗ connect ${f.ref}/${f.pin}: ${f.reason}`);

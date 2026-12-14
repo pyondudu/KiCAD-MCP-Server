@@ -26,6 +26,8 @@ import re
 import subprocess
 from typing import Any, Dict, Optional
 
+from utils.subprocess_flags import windows_no_console_flags
+
 logger = logging.getLogger("kicad_interface")
 
 # Formats accepted by `kicad-cli pcb import --format`.
@@ -99,7 +101,14 @@ class PcbImportCommands:
         cmd.append(input_file)
 
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=600,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
+            )
         except Exception as e:  # noqa: BLE001 - surface subprocess failures as tool errors
             return {"success": False, "error": str(e)}
 

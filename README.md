@@ -1,21 +1,41 @@
-# Discussions. Get in here.
-
-https://github.com/mixelpixx/KiCAD-MCP-Server/discussions/73
-
-> ## 🚀 Meet Konnect — the next generation
->
-> **[Konnect](https://github.com/mixelpixx/Konnect)** is this project rebuilt from
-> scratch in Rust as a native KiCAD 10 plugin: a single binary with no runtime
-> dependencies, built on KiCAD's official IPC API instead of SWIG, with 171 tools,
-> bundled Claude skills and agents, design-review audits, and a manufacturing
-> pipeline. It's where new development happens — licensed AGPL-3.0 (free for
-> individuals and open source; commercial licenses available for businesses).
->
-> This Python/TypeScript server remains fully open (MIT) and maintained.
-
 # KiCAD MCP Server
 
 A Model Context Protocol (MCP) server that enables AI assistants like Claude to interact with KiCAD for PCB design automation. Built on the MCP 2025-06-18 specification, this server provides comprehensive tool schemas and real-time project state access for intelligent PCB design workflows.
+
+**Open source (MIT) and actively maintained.** New releases keep coming, and bug
+reports, pull requests and [discussion](https://github.com/mixelpixx/KiCAD-MCP-Server/discussions)
+are welcome here.
+
+> ## Konnect is now Konnect-EDA, at Orchis.ai
+>
+> **[Konnect-EDA](https://github.com/Orchis-ai-LLC/Konnect-EDA)** grew out of this
+> project. It is a native KiCad 10 plugin: a single Rust binary that works through
+> KiCad's official IPC API and `kicad-cli`, with no SWIG. Its 228 tools, in 21
+> on-demand toolsets, cover schematic capture, PCB layout and routing, ERC and DRC,
+> design-review audits, JLCPCB parts and fab outputs, with bundled skills for Claude
+> and Codex.
+>
+> - **Free for students, hobbyists and individual developers, now and after 1.0.**
+>   Everyone can use it free during the beta. From 1.0, personal, hobby, student and
+>   individual developer use stays free, with a free license key. Only businesses need
+>   a commercial license. See [licensing](https://konnect-eda.orchis.ai/licensing/).
+> - **Get it:** install guide and downloads on [GitHub](https://github.com/Orchis-ai-LLC/Konnect-EDA),
+>   and more at [konnect-eda.orchis.ai](https://konnect-eda.orchis.ai).
+> - **Runs on your machine.** It sends nothing to Orchis.ai. See
+>   [what leaves your machine](https://konnect-eda.orchis.ai/#leaves).
+> - **Help build it:** report bugs and request features in
+>   [its issues](https://github.com/Orchis-ai-LLC/Konnect-EDA/issues). Code
+>   contributors can [sign up here](https://orchis.ai/konnect/join).
+>
+> The earlier `mixelpixx/Konnect` repository is archived. Konnect-EDA replaces it.
+
+|                | KiCAD MCP Server (this repository)                          | Konnect-EDA                                                                                                                        |
+| -------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| License        | MIT, open source                                            | Closed source. Free for students, hobbyists and individual developers; businesses need a license from 1.0                          |
+| KiCad versions | 9 and 10                                                    | 10                                                                                                                                 |
+| Runs as        | Python and TypeScript MCP server                            | Native KiCad plugin, a single Rust binary                                                                                          |
+| Works through  | KiCad's Python API (SWIG), with an experimental IPC backend | KiCad's IPC API and `kicad-cli`                                                                                                    |
+| Home           | Here                                                        | [Orchis-ai-LLC/Konnect-EDA](https://github.com/Orchis-ai-LLC/Konnect-EDA) · [konnect-eda.orchis.ai](https://konnect-eda.orchis.ai) |
 
 ## Overview
 
@@ -23,8 +43,8 @@ The [Model Context Protocol](https://modelcontextprotocol.io/) is an open standa
 
 **Key Capabilities:**
 
-- 254 tools registered, every one of them indexed for keyword discovery
-- 254 tools across 20 categories with JSON Schema validation
+- 264 tools registered, every one of them indexed for keyword discovery
+- 264 tools across 21 categories with JSON Schema validation
 - Keyword tool discovery via `search_tools` / `get_category_tools`
 - Optional toolboxes: start with a 37-tool core and open the rest by category,
   to save context and stay under client tool limits
@@ -42,6 +62,75 @@ The [Model Context Protocol](https://modelcontextprotocol.io/) is an open standa
 ## Try out Arduino MCP - now you can get Claude to help in the IDE, real time!:
 
 https://github.com/mixelpixx/arduino-ide
+
+## What's New in v2.10.0
+
+KiCad 10 assembly variants, a schematic legibility check, and a large batch of
+fixes for the live KiCad (IPC) board, Windows and macOS, and tools whose
+parameters were ignored. Thanks to @dp-web4, @Razepriv, @SerdarEvcil,
+@IG-ABHINAV, @danielboston38, @YORROY123, @karu2003, @alainchen6,
+@kunaltaydetayde7552-ship-it, @Ujas-PersistentCoder, @Chandra-Prakash-TS,
+@zerone0x, @devskale, @bentech and @andy83-projects.
+
+### New tools
+
+- A `variants` toolbox for KiCad 10 assembly variants: list and create
+  variants, set a part's DNP status or field overrides per variant, and export
+  a variant's BOM (@karu2003).
+- `check_schematic_legibility` finds what a reader trips over: text over text
+  or over a symbol, bodies on top of each other, wires through text, and items
+  off the frame (@dp-web4).
+- `set_schematic_paper` sets the sheet size and orientation, and
+  `create_project` and `create_schematic` take a `paper` option
+  (@danielboston38).
+- `list_schematic_rectangles` and `set_schematic_rectangle` (@Razepriv),
+  `add_copper_keepout` on the live board (@bentech), and
+  `uninstall_gui_driver` (@IG-ABHINAV).
+
+### Autorouting and board sync
+
+- `autoroute` passes the board's `.kicad_dru` and `.kicad_pro` rules and any
+  Freerouting settings, keeps what was routed when its time runs out, and
+  works on the board named by `boardPath` (@dp-web4).
+- `sync_schematic_to_board` can preview with `dryRun`, replace changed
+  footprints and delete removed ones. Net classes reach KiCad 9 and 10, and an
+  SES import keeps each via's drill (@dp-web4).
+
+### Live KiCad board (IPC)
+
+- Board commands with no IPC route are refused while KiCad owns the board,
+  instead of reporting success on a copy KiCad never shows (@SerdarEvcil).
+- `save_board`, `delete_trace`, `route_pad_to_pad` and `get_component_pads`
+  work on the live board, and IPC lists return bare UUIDs (@SerdarEvcil).
+- Backend failures reach the client as MCP errors (`isError: true`)
+  (@dp-web4).
+
+### Fixes
+
+- Tools now read the parameters their schemas declare: `run_drc`,
+  `export_gerber`, `export_pdf`, `add_board_text`, `search_footprints`,
+  `get_footprint_info` and `list_library_footprints`. `group_components` and
+  `replace_component` work, and `add_component_annotation`, which never
+  worked, is removed (@Razepriv).
+- Placement and courtyards match KiCad: `suggest_placement` rotates parts the
+  way KiCad does (@Chandra-Prakash-TS), and `check_courtyard_overlaps` agrees
+  with KiCad's DRC on courtyards that only touch (@YORROY123).
+- Fewer false reports from the schematic checks: LED wires,
+  bus entries, no-connect flags, and items inside `sheet_instances`
+  (@YORROY123, @Ujas-PersistentCoder, @IG-ABHINAV).
+- Windows: files keep LF line endings, no console window flashes, and the
+  setup scripts no longer stop at KiCad detection or on a Python warning
+  (@dp-web4, @IG-ABHINAV, @Razepriv). macOS: KiCad is found in
+  `/Applications/KiCad.app`, and process detection no longer matches this
+  server (@IG-ABHINAV, @danielboston38).
+- Schematic edits are atomic and keep line endings (@andy83-projects); new
+  symbol libraries match the project's KiCad version (@devskale);
+  `add_library_symbol_property` no longer breaks the file (@zerone0x); and
+  `batch_connect` explains PWR_FLAG instead of recommending one (@alainchen6).
+- Moving and autoplacing a symbol's fields handles rotated and mirrored
+  symbols (@kunaltaydetayde7552-ship-it).
+
+Full details in the [CHANGELOG](CHANGELOG.md).
 
 ## What's New in v2.9.0
 
@@ -257,10 +346,16 @@ disables only the schematic tools that need it (#389, @AmirF194).
 
 ### GUI driver, opt-in
 
-Eleven tools drive KiCad's live GUI: menus, toolbars, dialogs and
+Twelve tools drive KiCad's live GUI: menus, toolbars, dialogs and
 action-plugin buttons (#333, @rossvonfange). Nothing is installed until you run
 `install_gui_driver`, and the helper listens only when
 `KICAD_GUI_DRIVER_ENABLE=1` is set, on 127.0.0.1, with a per-session token.
+Run `uninstall_gui_driver` to remove the deployed helper (restart KiCad for a
+loaded helper to go away), or delete
+`<kicad-data>/<ver>/3rdparty/plugins/com_github_rossvonfange_kicad-gui-driver/`
+by hand. For a complete clean-up, also delete the session token file
+`gui_driver_<port>.token` (in `~/.local/share/kicad/` on Linux,
+`%APPDATA%\kicad\` on Windows, `~/Library/Preferences/kicad/` on macOS).
 
 ### KiCad 10, IPC and Freerouting
 
@@ -283,7 +378,7 @@ sheet: about ten times faster on KiCad's demo projects, with identical results
 
 ### New tools
 
-- **GUI driver**: the eleven tools above.
+- **GUI driver**: the twelve tools above.
 - **Digi-Key**: `digikey_search_parts`, `digikey_check_library_availability`,
   `digikey_test_connection` (#368, @karu2003).
 - **`set_net_color`** (#375, @JMcordobamendez).
@@ -725,10 +820,10 @@ instead of guessing:
 
 - **33 core tools** that `search_tools` surfaces first, covering the
   operations nearly every session needs
-- **20 categories** (board, component, export, drc, schematic, library,
+- **21 categories** (board, component, export, drc, schematic, library,
   symbol_library, symbol_pins, schematic_hierarchy, schematic_layout,
   schematic_batch, routing, autoroute, validation, parts-registry, digikey,
-  gui-driver, footprint, import, jlcpcb)
+  gui-driver, footprint, import, jlcpcb, variants)
 - **Discovery tools**:
   - `list_tool_categories` - Browse all available categories
   - `get_category_tools` - View tools in a specific category
@@ -856,11 +951,13 @@ Access project state without executing tools:
 
 ## Available Tools
 
-The server exposes every tool directly, so your assistant can call any of them without a discovery step -- just ask for what you want to accomplish. All **254 tools** are also indexed into 20 functional categories, so `search_tools` and `get_category_tools` can find one by keyword, and each category doubles as a [toolbox](#toolboxes).
+The server exposes every tool directly, so your assistant can call any of them without a discovery step -- just ask for what you want to accomplish. All **264 tools** are also indexed into 21 functional categories, so `search_tools` and `get_category_tools` can find one by keyword, and each category doubles as a [toolbox](#toolboxes).
 
 The lists below are a curated tour of the most useful tools, not the full set.
-For the complete, generated reference of all 254 tools -- including how each one
+For the complete, generated reference of all 264 tools -- including how each one
 is discovered -- see [Tool Inventory](docs/TOOL_INVENTORY.md).
+For a worked example of per-variant DNP, field overrides and BOM export, see
+[KiCad 10 design variants](docs/DESIGN_VARIANTS.md).
 
 ### Project Management (12 tools)
 
@@ -891,7 +988,7 @@ is discovered -- see [Tool Inventory](docs/TOOL_INVENTORY.md).
 - `list_graphics` / `update_graphic` / `delete_graphic` - Inspect and edit drawing items
 - `import_svg_logo` - Import SVG file as PCB silkscreen polygons
 
-### Component Management (28 tools)
+### Component Management (27 tools)
 
 - `place_component` - Place single component with footprint
 - `move_component` - Reposition existing component
@@ -900,9 +997,8 @@ is discovered -- see [Tool Inventory](docs/TOOL_INVENTORY.md).
 - `edit_component` - Modify component properties
 - `find_component` - Search by reference or value
 - `get_component_properties` - Query component details
-- `add_component_annotation` - Add annotation/comment
 - `group_components` - Group multiple components
-- `replace_component` - Replace with different footprint
+- `replace_component` - Swap a footprint and value (alias of `edit_component`)
 - `get_component_pads` - Get all pad information
 - `get_component_list` - List all placed components
 - `get_pad_position` - Get precise pad position
@@ -1847,8 +1943,8 @@ How many Basic parts are available?
 
 - **JSON-RPC 2.0 Transport:** Bi-directional communication via STDIO
 - **Protocol Version:** MCP 2025-06-18
-- **Capabilities:** Tools (244), Resources (23)
-- **Tool discovery:** keyword search catalogue indexing 184 tools in 17 categories
+- **Capabilities:** Tools (264), Resources (23)
+- **Tool discovery:** keyword search catalogue indexing 264 tools in 21 categories
 - **Error Handling:** Standard JSON-RPC error codes
 
 ### TypeScript Server (`src/`)
@@ -1994,11 +2090,11 @@ npm run format
 
 ## Project Status
 
-**Current Version:** 2.9.0
+**Current Version:** 2.10.0
 
 See [STATUS_SUMMARY.md](docs/STATUS_SUMMARY.md) for the complete status matrix and [CHANGELOG.md](CHANGELOG.md) for detailed release notes.
 
-**Working Features (244 tools):**
+**Working Features (264 tools):**
 
 - Project management with snapshot checkpointing
 - Complete board design (outline, layers, zones, mounting holes, text, SVG logos)
@@ -2103,6 +2199,6 @@ If you use this project in your research or publication, please cite:
   author = {mixelpixx},
   year = {2026},
   url = {https://github.com/mixelpixx/KiCAD-MCP-Server},
-  version = {2.9.0}
+  version = {2.10.0}
 }
 ```

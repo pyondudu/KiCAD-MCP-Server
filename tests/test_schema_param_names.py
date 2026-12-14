@@ -59,12 +59,9 @@ pytestmark = [
 
 # zod-declared (or object-literal-sent) keys the Python handler never reads.
 KNOWN_ZOD_UNREAD: Dict[str, Set[str]] = {
-    "add_board_text": {"style"},
     "align_components": {"alignmentType", "referenceComponent"},
     "duplicate_component": {"count", "offset"},
-    "get_footprint_info": {"library_name"},
     "list_libraries": {"search_paths"},
-    "list_library_footprints": {"filter", "limit"},
     "place_component_array": {"columnSpacing", "footprint", "rowSpacing", "startReference"},
     "set_design_rules": {"courtyardClearance", "requireCourtyard"},
 }
@@ -74,22 +71,13 @@ KNOWN_JSONRPC_UNREAD: Dict[str, Set[str]] = {
     "add_schematic_component": {"symbol"},
     "align_components": {"direction"},
     "duplicate_component": {"offsetX", "offsetY", "sourceReference"},
-    "export_gerber": {"includeDrillFiles"},
-    "export_pdf": {"colorMode"},
-    "get_footprint_info": {"footprint"},
     "place_component_array": {"footprint", "startNumber", "startX", "startY"},
     "route_trace": {"netName", "points"},
-    "run_drc": {"includeWarnings"},
-    "search_footprints": {"query"},
 }
 
 # TypeScript tools that call a Python command with no entry in command_routes:
 # every call answers "unknown command".
-KNOWN_UNROUTED: Set[str] = {
-    "add_component_annotation",
-    "group_components",
-    "replace_component",
-}
+KNOWN_UNROUTED: Set[str] = set()
 
 # --- TypeScript side ---------------------------------------------------------
 

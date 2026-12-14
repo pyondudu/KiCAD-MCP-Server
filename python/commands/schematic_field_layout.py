@@ -14,15 +14,26 @@ rather than depending on the output shape of other handlers.
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from commands.pin_locator import PinLocator
 from commands.schematic import SchematicLoadError, SchematicManager
+from commands.schematic_text_metrics import field_bbox as shared_field_bbox
+from commands.schematic_text_metrics import label_bbox as shared_label_bbox
+from commands.schematic_text_metrics import text_height as shared_text_height
 from commands.schematic_text_utils import (
+    _extract_property_justify,
     _extract_property_position,
     _extract_property_visible,
+    _extract_symbol_transform,
     _find_placed_symbol_block,
+    _format_justify_label,
     _move_property_in_block,
+    _normalize_angle,
+    effective_field_justification,
+    is_multiple_of_90,
+    sheet_angle_to_stored_angle,
+    stored_angle_to_drawn_angle,
 )
 
 logger = logging.getLogger("kicad_interface")
@@ -121,11 +132,61 @@ def _bbox_overlaps(a, b, margin=0.0):
     )
 
 
+def _resolve_and_move_property(
+    block_text: str,
+    property_name: str,
+    x: float,
+    y: float,
+    angle: Optional[float],
+    visible: bool,
+) -> Optional[Tuple[str, Optional[Dict[str, float]], Dict[str, Any]]]:
+    """Convert sheet-absolute *angle* (or preserve existing), rewrite the property,
+    and compute its stored angle, drawn angle, and effective justification.
+
+    Returns ``(new_block, old_pos, orientation_info)`` or ``None`` if *property_name*
+    was not found in *block_text*.
+    """
+    old_pos = _extract_property_position(block_text, property_name)
+    sym_rot, sym_mirror = _extract_symbol_transform(block_text)
+
+    if angle is None:
+        stored_angle = _normalize_angle(old_pos["angle"]) if old_pos is not None else 0
+    else:
+        stored_angle = sheet_angle_to_stored_angle(float(angle), sym_rot, sym_mirror)
+
+    new_block, n_subs = _move_property_in_block(
+        block_text, property_name, x, y, stored_angle, visible
+    )
+    if n_subs == 0:
+        return None
+
+    drawn_angle = stored_angle_to_drawn_angle(stored_angle, sym_rot, sym_mirror)
+    stored_h, stored_v = _extract_property_justify(new_block, property_name)
+    eff_justify = effective_field_justification(
+        stored_h, stored_v, stored_angle, sym_rot, sym_mirror
+    )
+    orientation_info: Dict[str, Any] = {
+        "stored_angle": stored_angle,
+        "drawn_angle": drawn_angle,
+        "effective_justify": eff_justify,
+        "stored_justify": {"horizontal": stored_h, "vertical": stored_v},
+        "symbol_rotation": _normalize_angle(sym_rot),
+        "symbol_mirror": sym_mirror,
+    }
+    return new_block, old_pos, orientation_info
+
+
 class SchematicFieldLayoutCommands:
     """Handlers for schematic field placement."""
 
     def set_schematic_property_position(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Move a symbol's Reference or Value property field to a new coordinate."""
+        """Move a symbol's Reference or Value property field to a new coordinate.
+
+        ``angle``, when provided, is the desired sheet-absolute text angle
+        (0 = horizontal, 90 = vertical) and is converted to KiCad's symbol-local
+        stored angle. When ``angle`` is omitted, the field's existing stored angle
+        is preserved.
+        """
         logger.info("Setting schematic property position")
         try:
             schematic_path = params.get("schematicPath")
@@ -133,7 +194,7 @@ class SchematicFieldLayoutCommands:
             property_name = params.get("property")
             x = params.get("x")
             y = params.get("y")
-            angle = params.get("angle", 0)
+            angle = params.get("angle")
             visible = params.get("visible", True)
 
             if not all([schematic_path, reference, property_name, x is not None, y is not None]):
@@ -143,6 +204,11 @@ class SchematicFieldLayoutCommands:
                 }
             if property_name not in ("Reference", "Value"):
                 return {"success": False, "message": "property must be 'Reference' or 'Value'"}
+            if angle is not None and not is_multiple_of_90(angle):
+                return {
+                    "success": False,
+                    "message": f"angle must be a multiple of 90 degrees (got {angle})",
+                }
 
             sch_path = Path(schematic_path)
             if not sch_path.exists():
@@ -156,25 +222,38 @@ class SchematicFieldLayoutCommands:
                     "message": f"Component '{reference}' not found in schematic",
                 }
 
-            old_pos = _extract_property_position(block_text, property_name)
-            new_block, n_subs = _move_property_in_block(
-                block_text, property_name, x, y, angle, visible
+            moved = _resolve_and_move_property(
+                block_text, property_name, x, y, angle, bool(visible)
             )
-            if n_subs == 0:
+            if moved is None:
                 return {
                     "success": False,
                     "message": f"Property '{property_name}' not found in {reference}",
                 }
+            new_block, old_pos, info = moved
 
             new_content = content[:block_start] + new_block + content[block_end + 1 :]
-            sch_path.write_text(new_content, encoding="utf-8")
+            sch_path.write_bytes(new_content.encode("utf-8"))
 
             old_str = (
                 f"({old_pos['x']}, {old_pos['y']}, {old_pos['angle']}°)" if old_pos else "unknown"
             )
+            eff_label = _format_justify_label(
+                info["effective_justify"]["horizontal"], info["effective_justify"]["vertical"]
+            )
             return {
                 "success": True,
-                "message": f"Moved {reference}.{property_name} from {old_str} to ({x}, {y}, {angle}°)",
+                "message": (
+                    f"Moved {reference}.{property_name} from {old_str} to ({x}, {y}) "
+                    f"(stored_angle={info['stored_angle']}°, drawn_angle={info['drawn_angle']}°, "
+                    f"effective_justify={eff_label})"
+                ),
+                "reference": reference,
+                "property": property_name,
+                "x": x,
+                "y": y,
+                "visible": bool(visible),
+                **info,
             }
         except Exception as e:
             logger.error(f"Error setting property position: {e}")
@@ -208,7 +287,7 @@ class SchematicFieldLayoutCommands:
                 property_name = upd.get("property")
                 x = upd.get("x")
                 y = upd.get("y")
-                angle = upd.get("angle", 0)
+                angle = upd.get("angle")
                 visible = upd.get("visible", True)
 
                 if not reference or not property_name or x is None or y is None:
@@ -229,6 +308,15 @@ class SchematicFieldLayoutCommands:
                         }
                     )
                     continue
+                if angle is not None and not is_multiple_of_90(angle):
+                    failed.append(
+                        {
+                            "reference": reference,
+                            "property": property_name,
+                            "reason": f"angle must be a multiple of 90 degrees (got {angle})",
+                        }
+                    )
+                    continue
 
                 block_text, block_start, block_end = _find_placed_symbol_block(content, reference)
                 if block_text is None:
@@ -241,10 +329,10 @@ class SchematicFieldLayoutCommands:
                     )
                     continue
 
-                new_block, n_subs = _move_property_in_block(
-                    block_text, property_name, x, y, angle, visible
+                moved = _resolve_and_move_property(
+                    block_text, property_name, x, y, angle, bool(visible)
                 )
-                if n_subs == 0:
+                if moved is None:
                     failed.append(
                         {
                             "reference": reference,
@@ -253,6 +341,7 @@ class SchematicFieldLayoutCommands:
                         }
                     )
                     continue
+                new_block, _, info = moved
 
                 content = content[:block_start] + new_block + content[block_end + 1 :]
                 applied.append(
@@ -261,13 +350,14 @@ class SchematicFieldLayoutCommands:
                         "property": property_name,
                         "x": x,
                         "y": y,
-                        "angle": angle,
-                        "visible": visible,
+                        "angle": info["drawn_angle"],
+                        "visible": bool(visible),
+                        **info,
                     }
                 )
 
             if applied:
-                sch_path.write_text(content, encoding="utf-8")
+                sch_path.write_bytes(content.encode("utf-8"))
 
             return {
                 "success": len(failed) == 0,
@@ -297,42 +387,13 @@ class SchematicFieldLayoutCommands:
             if not sch_path.exists():
                 return {"success": False, "message": f"Schematic not found: {schematic_path}"}
 
-            chars_per_mm, text_height = 1.5, 1.27
-
             def snap(val):
                 return round(round(val / _GRID) * _GRID, 4)
 
+            # Text sizes come from schematic_text_metrics, shared with the
+            # declutter and legibility tools; the 1 mm margin keeps labels apart.
             def label_bbox(lx, ly, angle, name):
-                length = max(len(name), 1) * chars_per_mm + 1.0
-                half_h = text_height / 2.0
-                a = round(angle / 90) * 90 % 360
-                if a == 0:
-                    return {
-                        "x_min": lx,
-                        "y_min": ly - half_h,
-                        "x_max": lx + length,
-                        "y_max": ly + half_h,
-                    }
-                if a == 90:
-                    return {
-                        "x_min": lx - half_h,
-                        "y_min": ly - length,
-                        "x_max": lx + half_h,
-                        "y_max": ly,
-                    }
-                if a == 180:
-                    return {
-                        "x_min": lx - length,
-                        "y_min": ly - half_h,
-                        "x_max": lx,
-                        "y_max": ly + half_h,
-                    }
-                return {
-                    "x_min": lx - half_h,
-                    "y_min": ly,
-                    "x_max": lx + half_h,
-                    "y_max": ly + length,
-                }
+                return shared_label_bbox(lx, ly, angle, name, margin=1.0)
 
             def union(bb, other):
                 return {
@@ -343,14 +404,7 @@ class SchematicFieldLayoutCommands:
                 }
 
             def field_bbox(fx, fy, text):
-                half_w = max(len(str(text)), 1) * 0.75 / 2.0
-                half_h = text_height / 2.0
-                return {
-                    "x_min": fx - half_w,
-                    "y_min": fy - half_h,
-                    "x_max": fx + half_w,
-                    "y_max": fy + half_h,
-                }
+                return shared_field_bbox(fx, fy, text)
 
             try:
                 schematic = SchematicManager.load_schematic(schematic_path)
@@ -492,14 +546,15 @@ class SchematicFieldLayoutCommands:
                 # top/bottom pin ends within two grid steps of that edge.
                 top_pin_x = [px for px, py in pin_xy if py <= ext_bb["y_min"] + 2 * _GRID]
                 bottom_pin_x = [px for px, py in pin_xy if py >= ext_bb["y_max"] - 2 * _GRID]
+                line_h = shared_text_height()
 
                 def try_side(side):
-                    half_ref_h = text_height / 2.0
+                    half_ref_h = line_h / 2.0
                     half_ref_w = max(len(ref), 1) * 0.75 / 2.0
                     half_val_w = max(len(str(val_text)), 1) * 0.75 / 2.0
                     # One text line plus a gap: at 1.27 the two lines touched
                     # and read as one ("NE555D" drawn over "U1").
-                    stack = 2 * _GRID
+                    stack = max(2 * _GRID, line_h)
                     if side in ("above", "below"):
                         side_pins = top_pin_x if side == "above" else bottom_pin_x
                         # Centred over a pin on that side the text sits on the
@@ -521,10 +576,20 @@ class SchematicFieldLayoutCommands:
                     if side == "right":
                         x0 = ext_bb["x_max"] + clearance
                         ref_y = snap(cy)
-                        return snap(x0 + half_ref_w), ref_y, snap(x0 + half_val_w), ref_y + stack
+                        return (
+                            snap(x0 + half_ref_w),
+                            ref_y,
+                            snap(x0 + half_val_w),
+                            round(ref_y + stack, 4),
+                        )
                     x0 = ext_bb["x_min"] - clearance
                     ref_y = snap(cy)
-                    return snap(x0 - half_ref_w), ref_y, snap(x0 - half_val_w), ref_y + stack
+                    return (
+                        snap(x0 - half_ref_w),
+                        ref_y,
+                        snap(x0 - half_val_w),
+                        round(ref_y + stack, 4),
+                    )
 
                 ref_x = ref_y = val_x = val_y = ref_bb = val_bb = None
                 for side in sides:
@@ -541,6 +606,8 @@ class SchematicFieldLayoutCommands:
 
                 placed_field_bboxes.append(ref_bb)
                 placed_field_bboxes.append(val_bb)
+                # angle=0 is sheet-absolute horizontal; batch_set_schematic_property_positions
+                # converts it to each symbol's local frame (90° stored on 90°/270° parts).
                 updates.append(
                     {"reference": ref, "property": "Reference", "x": ref_x, "y": ref_y, "angle": 0}
                 )

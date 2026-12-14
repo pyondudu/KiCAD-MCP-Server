@@ -4,10 +4,10 @@
      run `npm run build && npm run docs:tools` instead. Descriptions already
      in this file are preserved, so improving the wording here is safe. -->
 
-**Version:** 2.9.0
-**Tools registered on the server:** 254
-**Tools indexed for keyword discovery:** 254 in 20 categories
-**Last updated:** 2026-11-25
+**Version:** 2.10.0
+**Tools registered on the server:** 264
+**Tools indexed for keyword discovery:** 264 in 21 categories
+**Last updated:** 2026-12-14
 
 ## How to read this document
 
@@ -52,7 +52,7 @@ _Source: `src/tools/project.ts`_
 
 ---
 
-## Board Management (21 tools)
+## Board Management (22 tools)
 
 _Source: `src/tools/board.ts`_
 
@@ -76,13 +76,14 @@ _Source: `src/tools/board.ts`_
 | `add_mounting_hole`     | Add mounting hole with optional pad                                                                                                 | `board`   |
 | `add_board_text`        | Add text annotation to board                                                                                                        | `board`   |
 | `add_zone`              | Add copper zone/pour with clearance settings                                                                                        | `board`   |
+| `add_copper_keepout`    | Add a live KiCad rule area that excludes copper zone fill on the selected enabled copper layers.                                    | `board`   |
 | `get_board_extents`     | Get bounding box of board                                                                                                           | `board`   |
 | `get_board_2d_view`     | Render 2D board view (PNG/JPG/SVG)                                                                                                  | `board`   |
 | `import_svg_logo`       | Import SVG file as polygons on silkscreen layer                                                                                     | `board`   |
 
 ---
 
-## Component Management (28 tools)
+## Component Management (27 tools)
 
 _Source: `src/tools/component.ts`_
 
@@ -97,9 +98,8 @@ _Source: `src/tools/component.ts`_
 | `set_footprint_type`        | Set the placement type (through_hole / smd / unspecified) and optional exclusion flags on a placed PCB footprint.                           | `component` |
 | `find_component`            | Search components by reference or value                                                                                                     | `component` |
 | `get_component_properties`  | Get all properties of a component                                                                                                           | `component` |
-| `add_component_annotation`  | Add annotation/comment to component                                                                                                         | `component` |
 | `group_components`          | Group multiple components together                                                                                                          | `component` |
-| `replace_component`         | Replace component with different footprint                                                                                                  | `component` |
+| `replace_component`         | Alias of `edit_component`: swap a footprint and value                                                                                       | `component` |
 | `get_component_pads`        | Get all pad information for a component                                                                                                     | `component` |
 | `get_pads`                  | Return pads for one PCB component, selected refs, or all components, including XY, layer, size and net.                                     | `component` |
 | `get_net_pads`              | Return every PCB pad attached to a net name or net code.                                                                                    | `component` |
@@ -201,7 +201,7 @@ _Source: `src/tools/export.ts`_
 
 ---
 
-## Schematic (47 tools)
+## Schematic (51 tools)
 
 _Source: `src/tools/schematic.ts`_
 
@@ -242,6 +242,7 @@ _Source: `src/tools/schematic.ts`_
 | `backannotate_footprints`             | Copy footprint assignments from a .kicad_pcb back into the schematic's Footprint fields — the reverse of sync_schematic_to_board.                    | `schematic`             |
 | `create_board_from_schematic`         | Create a new .kicad_pcb file from a schematic, then update the PCB from that schematic so footprints and nets are present.                           | Essential               |
 | `get_schematic_view_region`           | Render a specific region of the schematic as image                                                                                                   | `schematic`             |
+| `check_schematic_legibility`          | Checks whether a person can read a schematic sheet: what ERC and a netlist cannot see.                                                               | `schematic_layout`      |
 | `find_overlapping_elements`           | Find schematic elements that visually overlap                                                                                                        | `schematic_layout`      |
 | `get_elements_in_region`              | Get all elements inside an XY bounding box                                                                                                           | `schematic_layout`      |
 | `find_wires_crossing_symbols`         | Find wires that cross through symbol bodies (DRC helper)                                                                                             | `schematic_layout`      |
@@ -252,7 +253,10 @@ _Source: `src/tools/schematic.ts`_
 | `get_net_at_point`                    | Get the net name at an XY coordinate                                                                                                                 | `schematic`             |
 | `add_schematic_hierarchical_label`    | Add hierarchical label for multi-sheet connections                                                                                                   | `schematic_hierarchy`   |
 | `list_schematic_texts`                | List all text annotations (with optional filter)                                                                                                     | `schematic`             |
+| `set_schematic_paper`                 | Set the sheet paper size (A4, A3, USLetter, ...) and orientation                                                                                     | `schematic`             |
 | `add_schematic_text`                  | Add free-form text annotation to schematic                                                                                                           | `schematic`             |
+| `list_schematic_rectangles`           | List rectangles drawn on a sheet (corners, stroke, fill, uuid)                                                                                       | `schematic`             |
+| `set_schematic_rectangle`             | Create, edit or delete a rectangle drawn on a sheet                                                                                                  | `schematic`             |
 | `add_sheet_pin`                       | Add a sheet pin to a hierarchical sheet symbol                                                                                                       | `schematic_hierarchy`   |
 
 ---
@@ -286,6 +290,20 @@ _Source: `src/tools/schematic-hierarchy.ts`_
 | `set_sheet_property`           | Add/update a custom property on a hierarchical sheet (metadata, e.g. generator cell identity)                                            | `schematic_hierarchy` |
 | `get_sheet_properties`         | List hierarchical sheets with their full property maps                                                                                   | `schematic_hierarchy` |
 | `create_hierarchical_subsheet` | Create a new sub-sheet .kicad_sch file and link it into a parent schematic in a single call (create_schematic + add_hierarchical_sheet). | `schematic_hierarchy` |
+
+---
+
+## Assembly Variants (5 tools)
+
+_Source: `src/tools/variants.ts`_
+
+| Tool                    | Description                                                                  | Discovery  |
+| ----------------------- | ---------------------------------------------------------------------------- | ---------- |
+| `list_variants`         | List the assembly variants registered in a KiCad project.                    | `variants` |
+| `create_variant`        | Register a named assembly variant in a KiCad project.                        | `variants` |
+| `get_component_variant` | Read a component's DNP and field overrides for an assembly variant.          | `variants` |
+| `set_component_variant` | Set or remove a component's DNP and field overrides for an assembly variant. | `variants` |
+| `export_variant_bom`    | Export the bill of materials for a named assembly variant.                   | `variants` |
 
 ---
 
@@ -487,7 +505,7 @@ _Source: `src/tools/digikey-api.ts`_
 
 ---
 
-## gui-driver.ts (11 tools)
+## gui-driver.ts (12 tools)
 
 _Source: `src/tools/gui-driver.ts`_
 
@@ -504,6 +522,7 @@ _Source: `src/tools/gui-driver.ts`_
 | `kicad_gui_tree_atspi`         | Backend B: dump KiCad's accessible widget tree (role + name) from the Linux a11y bus — zero in-KiCad code.                    | `gui-driver` |
 | `kicad_gui_click_atspi`        | Backend B: activate the first accessible node matching `name` (and optional role) via do_action.                              | `gui-driver` |
 | `install_gui_driver`           | Deploy the in-KiCad GUI-driver helper plugin into the user's KiCad plugin tree (opt-in).                                      | `gui-driver` |
+| `uninstall_gui_driver`         | Remove the in-KiCad GUI-driver helper plugin from the user's KiCad plugin tree (the mirror of install_gui_driver).            | `gui-driver` |
 
 ---
 
@@ -524,14 +543,15 @@ _Source: `src/tools/toolboxes.ts`_
 | Source file              | Section                                | Tools   |
 | ------------------------ | -------------------------------------- | ------- |
 | `project.ts`             | Project and Board Files                | 12      |
-| `board.ts`               | Board Management                       | 21      |
-| `component.ts`           | Component Management                   | 28      |
+| `board.ts`               | Board Management                       | 22      |
+| `component.ts`           | Component Management                   | 27      |
 | `routing.ts`             | Routing                                | 19      |
 | `design-rules.ts`        | Design Rules and DRC                   | 9       |
 | `export.ts`              | Export and Fabrication Output          | 27      |
-| `schematic.ts`           | Schematic                              | 47      |
+| `schematic.ts`           | Schematic                              | 51      |
 | `schematic-batch.ts`     | Schematic Batch Operations             | 9       |
 | `schematic-hierarchy.ts` | Hierarchical Sheets                    | 5       |
+| `variants.ts`            | Assembly Variants                      | 5       |
 | `schematic-layout.ts`    | Schematic Layout and Cosmetics         | 5       |
 | `validation.ts`          | File Validation                        | 2       |
 | `library.ts`             | Footprint Libraries and Library Tables | 7       |
@@ -547,36 +567,37 @@ _Source: `src/tools/toolboxes.ts`_
 | `ui.ts`                  | KiCad UI and Backend                   | 3       |
 | `router.ts`              | Tool Discovery                         | 3       |
 | `digikey-api.ts`         | digikey-api.ts                         | 3       |
-| `gui-driver.ts`          | gui-driver.ts                          | 11      |
+| `gui-driver.ts`          | gui-driver.ts                          | 12      |
 | `toolboxes.ts`           | toolboxes.ts                           | 3       |
-| **Total**                |                                        | **254** |
+| **Total**                |                                        | **264** |
 
 ## Summary by discovery category
 
-These are the categories `search_tools` searches. They cover 254 of the 254 registered tools.
+These are the categories `search_tools` searches. They cover 264 of the 264 registered tools.
 
 | Category                   | Tools indexed |
 | -------------------------- | ------------- |
-| `board`                    | 17            |
-| `component`                | 24            |
+| `board`                    | 18            |
+| `component`                | 23            |
 | `export`                   | 27            |
 | `drc`                      | 10            |
-| `schematic`                | 37            |
+| `schematic`                | 40            |
 | `library`                  | 9             |
 | `symbol_library`           | 17            |
 | `symbol_pins`              | 3             |
 | `schematic_hierarchy`      | 7             |
-| `schematic_layout`         | 12            |
+| `schematic_layout`         | 13            |
 | `schematic_batch`          | 6             |
 | `routing`                  | 16            |
 | `autoroute`                | 4             |
+| `variants`                 | 5             |
 | `validation`               | 2             |
 | `footprint`                | 5             |
 | `import`                   | 2             |
 | `jlcpcb`                   | 7             |
 | `parts-registry`           | 3             |
 | `digikey`                  | 3             |
-| `gui-driver`               | 11            |
-| **Indexed total**          | **254**       |
+| `gui-driver`               | 12            |
+| **Indexed total**          | **264**       |
 | Registered but not indexed | 0             |
-| **Registered total**       | **254**       |
+| **Registered total**       | **264**       |

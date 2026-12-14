@@ -36,12 +36,14 @@ The following MCP commands have IPC handlers:
 | Command                    | IPC Handler                     | Status               |
 | -------------------------- | ------------------------------- | -------------------- |
 | `route_trace`              | `_ipc_route_trace`              | Implemented          |
+| `route_pad_to_pad`         | `_ipc_route_pad_to_pad`         | Implemented          |
 | `add_via`                  | `_ipc_add_via`                  | Implemented          |
 | `add_net`                  | `_ipc_add_net`                  | Implemented          |
 | `delete_trace`             | `_ipc_delete_trace`             | Falls back to SWIG   |
 | `query_traces`             | `_ipc_query_traces`             | Implemented          |
 | `get_nets_list`            | `_ipc_get_nets_list`            | Implemented          |
 | `add_copper_pour`          | `_ipc_add_copper_pour`          | Implemented          |
+| `add_copper_keepout`       | `_ipc_add_copper_keepout`       | IPC only             |
 | `refill_zones`             | `_ipc_refill_zones`             | Implemented          |
 | `add_text`                 | `_ipc_add_text`                 | Implemented          |
 | `add_board_text`           | `_ipc_add_text`                 | Implemented          |
@@ -56,6 +58,7 @@ The following MCP commands have IPC handlers:
 | `delete_component`         | `_ipc_delete_component`         | Implemented          |
 | `get_component_list`       | `_ipc_get_component_list`       | Implemented          |
 | `get_component_properties` | `_ipc_get_component_properties` | Implemented          |
+| `get_component_pads`       | `_ipc_get_component_pads`       | Implemented          |
 | `save_project`             | `_ipc_save_project`             | Implemented          |
 
 ### Implemented Backend Features
@@ -172,9 +175,38 @@ until it is reopened:
 - `get_backend_state` reports the pin as `sessionBackend` /
   `sessionBoardPath`, and its `backend` field reflects the session pin (not
   just connectivity) whenever a project is loaded.
+- `get_backend_state` and `is_dirty` report `dirty: null` while IPC owns the
+  live board, whether or not the session is pinned (#606): only KiCad knows
+  whether it holds unsaved edits.
 
 The runtime-reconnect workflow above still applies when **no project is
 loaded** — connectivity upgrades are only restricted once a board is open.
+
+### Board Commands Without an IPC Route (issue #606)
+
+Only the commands in `IPC_CAPABLE_COMMANDS` edit the board open in KiCad. The
+others work on the server's own copy of the board or on the board file. While
+IPC owns the live board (the session is pinned to IPC, or IPC is connected and
+KiCad has the board open without an `open_project`):
+
+- a KiCad started after the server counts: unless the session is pinned to
+  SWIG, these commands and `is_dirty` connect to it first, as IPC-capable
+  commands do.
+- a board **edit** with no IPC route is refused before it runs, so neither the
+  server's copy nor the file changes. The reply names the IPC-capable tool
+  that does the same job where there is one (`move_component` for
+  `batch_move_components`, `place_component` for `place_component_array`,
+  `route_trace` for `route_differential_pair`); otherwise, to work on the
+  file, save the board, close it in KiCad and call `open_project`. A preview
+  (`dryRun`, or `suggest_placement` without `apply`) still runs, as a read.
+- a board **read** with no IPC route, exports included, still answers, and its
+  `_backend_note` says it reflects the board file (or the server's copy of
+  it), not the editor; `save_board` first includes the editor's changes.
+
+`_BOARD_EDITS_WITHOUT_IPC` and `_BOARD_READS_WITHOUT_IPC` in
+`kicad_interface.py` list these commands. `tests/test_ipc_live_board_guard.py`
+fails when a command is in neither list nor in `IPC_CAPABLE_COMMANDS` and is
+not listed there as working off the board.
 
 ### Testing
 
@@ -226,7 +258,19 @@ Run the test script to verify IPC functionality:
 6. **SWIG-pinned sessions stay SWIG**: after `create_project`/`open_project`
    runs on SWIG, the session does not switch to IPC mid-project (see Session
    Pinning above) — reopen the project while it is open in the GUI to use IPC
-7. **Some operations may not work as expected**: This is experimental code
+7. **Footprint updates lose data inside KiCad** (#569): `move_component`,
+   `rotate_component`, `set_footprint_type` and `add_component_3d_model` send
+   each footprint back with `UpdateItems`, and KiCad rebuilds it from that
+   message. It drops what the message does not carry: the `(units ...)`
+   pad-to-unit map before KiCad 10.0.8
+   ([kicad#25859](https://gitlab.com/kicad/code/kicad/-/issues/25859)), and
+   pad fabrication properties such as a heatsink pad and the graphic stroke
+   type `default`, which becomes `solid`
+   ([kicad#26112](https://gitlab.com/kicad/code/kicad/-/issues/26112)). The
+   next save writes the loss to the file. These tools' replies carry a
+   `warnings` entry naming the footprints they rewrote; to keep everything,
+   make the change with the board closed in KiCad so the file backend edits it.
+8. **Some operations may not work as expected**: This is experimental code
 
 ## Troubleshooting
 

@@ -21,6 +21,8 @@ import re
 import subprocess
 from typing import Optional, Tuple
 
+from utils.subprocess_flags import windows_no_console_flags
+
 logger = logging.getLogger("kicad_interface")
 
 _ENV_VAR = "KICAD_MCP_KICAD_MAJOR"
@@ -65,7 +67,12 @@ def kicad_major_version() -> Optional[int]:
         cli = resolve_kicad_cli()
         if cli:
             out = subprocess.run(
-                [cli, "version"], capture_output=True, text=True, timeout=15
+                [cli, "version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_no_console_flags(),
             ).stdout
             major = _parse_major(out)
     except (OSError, subprocess.SubprocessError) as e:

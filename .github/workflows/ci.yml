@@ -176,7 +176,8 @@ jobs:
 
           retry sudo add-apt-repository --yes --no-update ppa:kicad/kicad-${{ matrix.kicad }}-releases
           retry sudo apt-get "${APT_OPTS[@]}" update
-          retry sudo apt-get "${APT_OPTS[@]}" install -y kicad kicad-libraries
+          # Headless pcbnew tests use no 3D models, demos or offline manuals.
+          retry sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends kicad kicad-symbols kicad-footprints kicad-templates
 
           mapfile -t KICAD_PYTHON_PACKAGES < <(
             {
@@ -194,7 +195,7 @@ jobs:
 
           if [ "${#KICAD_PYTHON_PACKAGES[@]}" -gt 0 ]; then
             echo "Installing KiCad Python packages: ${KICAD_PYTHON_PACKAGES[*]}"
-            retry sudo apt-get "${APT_OPTS[@]}" install -y "${KICAD_PYTHON_PACKAGES[@]}"
+            retry sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends "${KICAD_PYTHON_PACKAGES[@]}"
           fi
 
           KICAD_PYTHONPATH="$(python3 - <<'PY'
@@ -375,7 +376,7 @@ jobs:
           KICAD_USE_REAL_PCBNEW: "1"
         run: |
           export PYTHONPATH="$KICAD_PYTHONPATH:$PYTHONPATH"
-          pytest tests/test_real_pcbnew_matrix.py tests/test_pymupdf_swig_iterator.py -m "integration and real_pcbnew"
+          pytest tests/test_real_pcbnew_matrix.py tests/test_pymupdf_swig_iterator.py tests/test_netclass_patterns_real_pcbnew.py -m "integration and real_pcbnew"
 
   # Docker build test
   docker-build:
